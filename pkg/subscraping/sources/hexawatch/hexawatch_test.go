@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -19,22 +18,21 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-type immediateLimiter struct{}
+type noLimit struct{}
 
-func (immediateLimiter) Wait(ctx context.Context, _ string) error { return ctx.Err() }
+func (noLimit) Wait(ctx context.Context, _ string) error { return ctx.Err() }
 
 // reply is one canned API answer.
 type reply struct {
-	status  int
-	body    string
-	headers map[string]string
+	status   int
+	body     string
+	interval string // X-Hexawatch-Min-Interval-Ms, sent when not empty
+	headers  map[string]string
 }
 
-func ok(body string) reply {
-	return reply{status: http.StatusOK, body: body, headers: map[string]string{"X-Hexawatch-Min-Interval-Ms": "0"}}
-}
+func page(body string) reply { return reply{status: http.StatusOK, body: body, interval: "0"} }
 
-// fake serves replies in order and records the requests.
+// fake serves the replies in order and records each request and when it came.
 type fake struct {
 	mu       sync.Mutex
 	replies  []reply
@@ -52,315 +50,339 @@ func (f *fake) roundTrip(req *http.Request) (*http.Response, error) {
 		r, f.replies = f.replies[0], f.replies[1:]
 	}
 	h := http.Header{}
+	if r.interval != "" {
+		h.Set("X-Hexawatch-Min-Interval-Ms", r.interval)
+	}
 	for k, v := range r.headers {
 		h.Set(k, v)
 	}
 	return &http.Response{StatusCode: r.status, Body: io.NopCloser(strings.NewReader(r.body)), Header: h, Request: req}, nil
 }
 
-// harness runs a Source against a fake and captures what it tells the user.
-type harness struct {
-	t      *testing.T
-	source *Source
-	fake   *fake
-	notes  []string
+func (f *fake) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.requests)
 }
 
-func newHarness(t *testing.T, key string, replies ...reply) *harness {
-	h := &harness{t: t, source: &Source{}, fake: &fake{replies: replies}}
-	if key != "" {
-		h.source.AddApiKeys([]string{key})
+// run is one subfinder run: it starts from fresh shared state and, like
+// subfinder, builds a new Source for every domain.
+type run struct {
+	t     *testing.T
+	keys  []string
+	fake  *fake
+	mu    sync.Mutex
+	notes []string
+}
+
+func newRun(t *testing.T, keys []string, replies ...reply) *run {
+	r := &run{t: t, keys: keys, fake: &fake{replies: replies}}
+	prevNotify, prevShared := notify, shared
+	shared = newState()
+	notify = func(msg string) {
+		r.mu.Lock()
+		r.notes = append(r.notes, msg)
+		r.mu.Unlock()
 	}
-	prev := notify
-	notify = func(msg string) { h.notes = append(h.notes, msg) }
-	run = &runState{} // each test is a fresh subfinder run
-	t.Cleanup(func() { notify = prev })
-	return h
+	t.Cleanup(func() { notify, shared = prevNotify, prevShared })
+	return r
 }
 
-func (h *harness) run(domain string) (names []string, errs []error) {
-	h.t.Helper()
-	session := &subscraping.Session{
-		Client:         &http.Client{Transport: roundTripFunc(h.fake.roundTrip)},
-		RequestLimiter: immediateLimiter{},
+type outcome struct {
+	names []string
+	errs  []error
+	stats subscraping.Statistics
+}
+
+func (r *run) domainCtx(ctx context.Context, domain string, maxResults int) outcome {
+	r.t.Helper()
+	source := &Source{}
+	if len(r.keys) > 0 {
+		source.AddApiKeys(r.keys)
 	}
 	extractor, err := subscraping.NewSubdomainExtractor(domain)
-	require.NoError(h.t, err)
-	session.Extractor = extractor
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	ctx = context.WithValue(ctx, subscraping.CtxSourceArg, h.source.Name())
-	for r := range h.source.Run(ctx, domain, session) {
-		switch r.Type {
+	require.NoError(r.t, err)
+	session := &subscraping.Session{
+		Client:         &http.Client{Transport: roundTripFunc(r.fake.roundTrip)},
+		RequestLimiter: noLimit{},
+		Extractor:      extractor,
+		MaxResults:     maxResults,
+	}
+	ctx = context.WithValue(ctx, subscraping.CtxSourceArg, source.Name())
+	var o outcome
+	for res := range source.Run(ctx, domain, session) {
+		switch res.Type {
 		case subscraping.Subdomain:
-			names = append(names, r.Value)
+			o.names = append(o.names, res.Value)
 		case subscraping.Error:
-			errs = append(errs, r.Error)
+			o.errs = append(o.errs, res.Error)
 		}
 	}
-	return names, errs
+	o.stats = source.Statistics()
+	return o
 }
 
-const keylessHeaders = "5000"
-
-func anon(body string) reply {
-	return reply{status: http.StatusOK, body: body, headers: map[string]string{"X-Hexawatch-Plan": "anonymous", "X-Hexawatch-Min-Interval-Ms": keylessHeaders}}
+func (r *run) domain(domain string) outcome {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return r.domainCtx(ctx, domain, 0)
 }
 
-func TestKeylessSinglePage(t *testing.T) {
-	h := newHarness(t, "", anon(`{"hits":[{"san":"a.example.com"},{"san":"*.b.example.com"}],"next_cursor":""}`))
-	names, errs := h.run("example.com")
-	require.Empty(t, errs)
-	require.ElementsMatch(t, []string{"a.example.com", "*.b.example.com"}, names) // the runner strips "*." for every source
-	require.Len(t, h.fake.requests, 1)
-	q := h.fake.requests[0].URL.Query()
-	require.Equal(t, "api.hexawatch.eu", h.fake.requests[0].URL.Host)
-	require.Equal(t, "*.example.com", q.Get("q"))
-	require.Equal(t, "10000", q.Get("limit"))
-	require.Equal(t, "subfinder", q.Get("client"))
-	require.Empty(t, q.Get("cursor"))
-	require.Empty(t, h.fake.requests[0].Header.Get("Authorization"))
-}
-
-func TestKeyedFollowsCursorUntilBlank(t *testing.T) {
-	h := newHarness(t, "crt_live_test",
-		ok(`{"hits":[{"san":"a.example.com"}],"next_cursor":"c1"}`),
-		ok(`{"hits":[{"san":"b.example.com"}],"next_cursor":""}`))
-	names, errs := h.run("example.com")
-	require.Empty(t, errs)
-	require.Equal(t, []string{"a.example.com", "b.example.com"}, names)
-	require.Len(t, h.fake.requests, 2)
-	require.Equal(t, "c1", h.fake.requests[1].URL.Query().Get("cursor"))
-	require.Equal(t, "Bearer crt_live_test", h.fake.requests[1].Header.Get("Authorization"))
-	require.Empty(t, h.notes, "a keyed run without a hint prints nothing")
-}
-
-func TestPacingFollowsTheHeader(t *testing.T) {
-	paced := func(body string) reply {
-		return reply{status: http.StatusOK, body: body, headers: map[string]string{"X-Hexawatch-Min-Interval-Ms": "120"}}
-	}
-	h := newHarness(t, "crt_live_test",
-		paced(`{"hits":[],"next_cursor":"c1"}`),
-		paced(`{"hits":[],"next_cursor":""}`))
-	h.run("example.com")
-	require.Len(t, h.fake.at, 2)
-	require.GreaterOrEqual(t, h.fake.at[1].Sub(h.fake.at[0]), 120*time.Millisecond)
-}
-
-func rateLimited() reply {
-	return reply{status: http.StatusTooManyRequests, body: `{"error":"rate_limited","message":"slow down","retry_after_seconds":1}`,
-		headers: map[string]string{"Retry-After": "0", "X-Hexawatch-Min-Interval-Ms": "0"}}
-}
-
-func TestRateLimitedRetriesOnce(t *testing.T) {
-	h := newHarness(t, "crt_live_test", rateLimited(), ok(`{"hits":[{"san":"a.example.com"}],"next_cursor":""}`))
-	names, errs := h.run("example.com")
-	require.Empty(t, errs)
-	require.Equal(t, []string{"a.example.com"}, names)
-	require.Len(t, h.fake.requests, 2)
-}
-
-func TestRateLimitedTwiceStopsAndKeepsResults(t *testing.T) {
-	h := newHarness(t, "crt_live_test",
-		ok(`{"hits":[{"san":"a.example.com"}],"next_cursor":"c1"}`),
-		rateLimited(), rateLimited())
-	names, errs := h.run("example.com")
-	require.Empty(t, errs, "a rate limit is not an error for the user")
-	require.Equal(t, []string{"a.example.com"}, names)
-	require.Len(t, h.fake.requests, 3)
-}
-
-func TestQuotaExceededStopsForTheRun(t *testing.T) {
-	quota := reply{status: http.StatusTooManyRequests,
-		body:    `{"error":"quota_exceeded","message":"You've used the 500 anonymous requests allowed per IP this month.","retry_after_seconds":86000}`,
-		headers: map[string]string{"Retry-After": "86000"}}
-	h := newHarness(t, "", quota)
-	names, errs := h.run("example.com")
-	require.Empty(t, names)
-	require.Empty(t, errs)
-	names, errs = h.run("example.org")
-	require.Empty(t, names)
-	require.Empty(t, errs)
-	require.Len(t, h.fake.requests, 1, "no request after the quota is spent")
-	require.Len(t, h.notes, 1)
-	require.Contains(t, h.notes[0], "500 anonymous requests")
-}
-
-func TestHintPrintedOncePerRun(t *testing.T) {
-	hinted := anon(`{"hits":[{"san":"a.example.com"}],"next_cursor":"","upgrade_hint":{"reason":"truncated","message":"Showing the first 1,000 names.","signup_url":"https://app.hexawatch.eu/signup?ref=subfinder"}}`)
-	hinted.headers["X-Hexawatch-Min-Interval-Ms"] = "0"
-	h := newHarness(t, "", hinted, hinted)
-	h.run("example.com")
-	h.run("example.org")
-	require.Equal(t, []string{"Hexawatch: Showing the first 1,000 names. https://app.hexawatch.eu/signup?ref=subfinder"}, h.notes)
-}
-
-func TestKeylessLineOncePerRun(t *testing.T) {
-	empty := anon(`{"hits":[],"next_cursor":""}`)
-	h := newHarness(t, "", empty)
-	names, errs := h.run("example.com")
-	require.Empty(t, names)
-	require.Empty(t, errs)
-	require.Equal(t, []string{"Hexawatch: used without a key, at one request every 5 seconds. A free key (no card) or a paid plan goes faster and deeper: https://app.hexawatch.eu/signup?ref=subfinder"}, h.notes)
-}
-
-func TestNonJSONReplyIsOneError(t *testing.T) {
-	h := newHarness(t, "crt_live_test", reply{status: http.StatusBadGateway, body: "<html>502 Bad Gateway</html>"})
-	names, errs := h.run("example.com")
-	require.Empty(t, names)
-	require.Len(t, errs, 1)
-}
-
-func TestRefusedKeyIsOneError(t *testing.T) {
-	h := newHarness(t, "crt_live_revoked", reply{status: http.StatusUnauthorized, body: `{"error":"invalid api key"}`})
-	_, errs := h.run("example.com")
-	require.Len(t, errs, 1)
-	require.Contains(t, errs[0].Error(), "API key was refused")
-	require.Len(t, h.fake.requests, 1)
-}
-
-func TestRateLimitedWithoutRetryAfterStops(t *testing.T) {
-	h := newHarness(t, "crt_live_test", reply{status: http.StatusTooManyRequests, body: "Too Many Requests"})
-	start := time.Now()
-	names, errs := h.run("example.com")
-	require.Empty(t, names)
-	require.Empty(t, errs)
-	require.Len(t, h.fake.requests, 1)
-	require.Less(t, time.Since(start), time.Second)
-}
-
-// subfinder builds a new Source for every domain of a run, so the pacing,
-// the spent quota and the one notice must hold across instances.
-func TestRunStateSpansSourceInstances(t *testing.T) {
-	quota := reply{status: http.StatusTooManyRequests,
-		body:    `{"error":"quota_exceeded","message":"Monthly cap reached.","retry_after_seconds":86000}`,
-		headers: map[string]string{"Retry-After": "86000"}}
-	h := newHarness(t, "", quota)
-	h.run("example.com")
-	h.source = &Source{} // the next domain gets a fresh instance
-	h.run("example.org")
-	require.Len(t, h.fake.requests, 1, "no request after the quota is spent, even from a new instance")
-	require.Len(t, h.notes, 1)
-}
-
-func TestOneNoticeAcrossSourceInstances(t *testing.T) {
-	empty := anon(`{"hits":[],"next_cursor":""}`)
-	empty.headers["X-Hexawatch-Min-Interval-Ms"] = "0"
-	h := newHarness(t, "", empty, empty)
-	h.run("example.com")
-	h.source = &Source{}
-	h.run("example.org")
-	require.Len(t, h.notes, 1)
-}
-
-// subfinder enumerates several domains at once (-t, default 10): the runs
-// share one spacing and one quota.
-func runConcurrently(h *harness, domains ...string) {
+// domains enumerates several domains at once, as subfinder does with -t.
+func (r *run) domains(domains ...string) []outcome {
+	out := make([]outcome, len(domains))
 	var wg sync.WaitGroup
-	for _, d := range domains {
+	for i, d := range domains {
 		wg.Add(1)
-		go func() { defer wg.Done(); h.run(d) }()
+		go func() {
+			defer wg.Done()
+			out[i] = r.domain(d)
+		}()
 	}
 	wg.Wait()
-}
-
-func gaps(at []time.Time) []time.Duration {
-	sorted := append([]time.Time(nil), at...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Before(sorted[j]) })
-	var out []time.Duration
-	for i := 1; i < len(sorted); i++ {
-		out = append(out, sorted[i].Sub(sorted[i-1]))
-	}
 	return out
 }
 
-func TestConcurrentDomainsKeepTheSpacing(t *testing.T) {
-	paced := reply{status: http.StatusOK, body: `{"hits":[],"next_cursor":""}`, headers: map[string]string{"X-Hexawatch-Min-Interval-Ms": "150"}}
-	h := newHarness(t, "crt_live_test", paced, paced, paced)
-	run.interval, run.learned = 150*time.Millisecond, true
-	runConcurrently(h, "example.com", "example.org", "example.net")
-	require.Len(t, h.fake.at, 3)
-	for _, g := range gaps(h.fake.at) {
-		require.GreaterOrEqual(t, g, 140*time.Millisecond)
+func (r *run) notices() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.notes...)
+}
+
+func TestKeylessQuery(t *testing.T) {
+	r := newRun(t, nil, reply{status: http.StatusOK, interval: "5000",
+		body: `{"hits":[{"san":"a.example.com","all_sans":["b.example.com","other.org"]}],"next_cursor":""}`})
+	o := r.domain("example.com")
+	require.Empty(t, o.errs)
+	require.ElementsMatch(t, []string{"a.example.com", "b.example.com"}, o.names)
+	require.Equal(t, 1, r.fake.count())
+	req := r.fake.requests[0]
+	require.Equal(t, "https://api.hexawatch.eu/api/search", req.URL.Scheme+"://"+req.URL.Host+req.URL.Path)
+	require.Equal(t, "*.example.com", req.URL.Query().Get("q"))
+	require.Equal(t, "10000", req.URL.Query().Get("limit"))
+	require.Equal(t, "subfinder", req.URL.Query().Get("client"))
+	require.Empty(t, req.Header.Get("Authorization"))
+}
+
+func TestKeyedFollowsTheCursor(t *testing.T) {
+	r := newRun(t, []string{"crt_live_test"},
+		page(`{"hits":[{"san":"a.example.com"}],"next_cursor":"c2"}`),
+		page(`{"hits":[{"san":"b.example.com"}],"next_cursor":""}`))
+	o := r.domain("example.com")
+	require.Empty(t, o.errs)
+	require.ElementsMatch(t, []string{"a.example.com", "b.example.com"}, o.names)
+	require.Equal(t, 2, r.fake.count())
+	require.Equal(t, "Bearer crt_live_test", r.fake.requests[0].Header.Get("Authorization"))
+	require.Empty(t, r.fake.requests[0].URL.Query().Get("cursor"))
+	require.Equal(t, "c2", r.fake.requests[1].URL.Query().Get("cursor"))
+	require.Empty(t, r.notices(), "a keyed run that got everything says nothing")
+}
+
+func TestMaxResultsStopsPaging(t *testing.T) {
+	r := newRun(t, []string{"k"},
+		page(`{"hits":[{"san":"a.example.com"},{"san":"b.example.com"}],"next_cursor":"c2"}`),
+		page(`{"hits":[{"san":"c.example.com"}],"next_cursor":""}`))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	o := r.domainCtx(ctx, "example.com", 2)
+	require.Len(t, o.names, 2)
+	require.Equal(t, 1, r.fake.count())
+}
+
+func TestEmptyResult(t *testing.T) {
+	keyless := newRun(t, nil, reply{status: http.StatusOK, interval: "0", body: `{"hits":[],"next_cursor":""}`})
+	o := keyless.domain("example.com")
+	require.Empty(t, o.names)
+	require.Empty(t, o.errs)
+	require.Len(t, keyless.notices(), 1, "keyless: only the one line about the key")
+
+	keyed := newRun(t, []string{"k"}, page(`{"hits":[],"next_cursor":""}`))
+	o = keyed.domain("example.com")
+	require.Empty(t, o.names)
+	require.Empty(t, o.errs)
+	require.Empty(t, keyed.notices())
+}
+
+func TestOneNoticePerRun(t *testing.T) {
+	r := newRun(t, nil,
+		reply{status: http.StatusOK, interval: "0", body: `{"hits":[{"san":"a.example.com"}],"next_cursor":""}`},
+		reply{status: http.StatusOK, interval: "0", body: `{"hits":[{"san":"a.example.org"}],"next_cursor":""}`})
+	r.domain("example.com")
+	r.domain("example.org")
+	notes := r.notices()
+	require.Len(t, notes, 1)
+	require.Contains(t, notes[0], "without a key")
+	require.Contains(t, notes[0], "https://app.hexawatch.eu/signup?ref=subfinder")
+}
+
+func TestTheAPIHintIsTheNotice(t *testing.T) {
+	r := newRun(t, nil, reply{status: http.StatusOK, interval: "0", body: `{"hits":[{"san":"a.example.com"}],"next_cursor":"",
+		"upgrade_hint":{"reason":"truncated","message":"Showing the first 1,000 names.","signup_url":"https://app.hexawatch.eu/signup?ref=subfinder"}}`})
+	r.domain("example.com")
+	require.Equal(t, []string{"Hexawatch: Showing the first 1,000 names. https://app.hexawatch.eu/signup?ref=subfinder"}, r.notices())
+}
+
+// Domains enumerated at once share one spacing, with a 5 % margin: the
+// API's bucket holds one request.
+func TestConcurrentDomainsAreSpaced(t *testing.T) {
+	var replies []reply
+	for range 3 {
+		replies = append(replies, reply{status: http.StatusOK, interval: "200", body: `{"hits":[],"next_cursor":""}`})
+	}
+	r := newRun(t, []string{"k"}, replies...)
+	shared.account([]string{"k"}).interval = 200 * time.Millisecond // as announced by an earlier answer
+	r.domains("a.com", "b.com", "c.com")
+	require.Equal(t, 3, r.fake.count())
+	for i := 1; i < 3; i++ {
+		require.GreaterOrEqual(t, r.fake.at[i].Sub(r.fake.at[i-1]), 200*time.Millisecond)
 	}
 }
 
-func TestConcurrentKeylessFirstRequestsAreSpaced(t *testing.T) {
-	empty := reply{status: http.StatusOK, body: `{"hits":[],"next_cursor":""}`, headers: map[string]string{"X-Hexawatch-Min-Interval-Ms": "150"}}
-	h := newHarness(t, "", empty, empty)
-	runConcurrently(h, "example.com", "example.org")
-	require.Len(t, h.fake.at, 2)
-	require.GreaterOrEqual(t, gaps(h.fake.at)[0], 140*time.Millisecond)
+// Without a key the first requests are spaced before any answer arrives.
+func TestKeylessSpacingBeforeTheFirstAnswer(t *testing.T) {
+	newRun(t, nil)
+	a := shared.account(nil)
+	first, ok := a.turn()
+	require.True(t, ok)
+	require.Zero(t, first)
+	second, ok := a.turn()
+	require.True(t, ok)
+	require.GreaterOrEqual(t, second, 5*time.Second+200*time.Millisecond)
 }
 
-func TestConcurrentDomainsStopAfterTheQuota(t *testing.T) {
-	quota := reply{status: http.StatusTooManyRequests,
-		body:    `{"error":"quota_exceeded","message":"Monthly cap reached.","retry_after_seconds":86000}`,
-		headers: map[string]string{"Retry-After": "86000", "X-Hexawatch-Min-Interval-Ms": "50"}}
-	h := newHarness(t, "crt_live_test", quota, quota, quota)
-	run.interval, run.learned = 50*time.Millisecond, true
-	runConcurrently(h, "example.com", "example.org", "example.net")
-	require.Len(t, h.fake.requests, 1)
-	require.Len(t, h.notes, 1)
+// subfinder's default -t 10 keyless queues at most 10 × 5.25 s: no domain
+// of a default run skips the source.
+func TestDefaultThreadsNeverSkip(t *testing.T) {
+	require.Greater(t, maxWait, 10*(keylessInterval+keylessInterval/20))
 }
 
-// The API's bucket holds one request: arriving a hair early is refused, so
-// requests leave a margin over the announced interval.
-func TestSpacingKeepsAMarginOverTheInterval(t *testing.T) {
-	paced := reply{status: http.StatusOK, body: `{"hits":[],"next_cursor":""}`, headers: map[string]string{"X-Hexawatch-Min-Interval-Ms": "200"}}
-	h := newHarness(t, "crt_live_test", paced, paced)
-	run.interval, run.learned = 200*time.Millisecond, true
-	runConcurrently(h, "example.com", "example.org")
-	require.GreaterOrEqual(t, gaps(h.fake.at)[0], 209*time.Millisecond)
+// A domain that would wait longer than maxWait for its turn skips the
+// source instead of holding up subfinder's run.
+func TestALongWaitSkipsTheDomain(t *testing.T) {
+	r := newRun(t, nil, reply{status: http.StatusOK, interval: "70000", body: `{"hits":[{"san":"a.example.com"}],"next_cursor":""}`})
+	require.Len(t, r.domain("example.com").names, 1)
+	start := time.Now()
+	o := r.domain("example.org")
+	require.Less(t, time.Since(start), time.Second)
+	require.Empty(t, o.errs)
+	require.True(t, o.stats.Skipped)
+	require.Equal(t, 1, r.fake.count())
 }
 
-// Before the first answer a run does not know its plan: one request goes
-// out, the others wait for it, so a spent quota stops them all.
-func TestConcurrentKeyedFirstRequestsWaitForTheFirstAnswer(t *testing.T) {
-	quota := reply{status: http.StatusTooManyRequests,
-		body:    `{"error":"quota_exceeded","message":"Monthly cap reached.","retry_after_seconds":86000}`,
-		headers: map[string]string{"Retry-After": "86000", "X-Hexawatch-Min-Interval-Ms": "1000"}}
-	h := newHarness(t, "crt_live_test", quota, quota)
-	runConcurrently(h, "example.com", "example.org")
-	require.Len(t, h.fake.requests, 1)
-}
-
-// Programs that embed subfinder live longer than a month: a spent quota
-// stops the source until the API's Retry-After, not for good.
-func TestQuotaStopEndsWhenRetryAfterRunsOut(t *testing.T) {
-	quota := reply{status: http.StatusTooManyRequests,
-		body:    `{"error":"quota_exceeded","message":"Monthly cap reached.","retry_after_seconds":3600}`,
-		headers: map[string]string{"Retry-After": "3600", "X-Hexawatch-Min-Interval-Ms": "0"}}
-	fine := reply{status: http.StatusOK, body: `{"hits":[{"san":"a.example.com"}],"next_cursor":""}`, headers: map[string]string{"X-Hexawatch-Min-Interval-Ms": "0"}}
-	h := newHarness(t, "crt_live_test", quota, fine)
-	clock := time.Now()
-	now = func() time.Time { return clock }
-	t.Cleanup(func() { now = time.Now })
-	h.run("example.com")
-	h.run("example.com")
-	require.Len(t, h.fake.requests, 1, "still spent")
-	clock = clock.Add(3601 * time.Second)
-	names, _ := h.run("example.com")
-	require.Equal(t, []string{"a.example.com"}, names)
-}
-
-// A revoked key is refused once: later domains of the run skip quietly
-// instead of each sending a request and printing the same warning.
-func TestRefusedKeyStopsTheRun(t *testing.T) {
-	refused := reply{status: http.StatusUnauthorized, body: `{"error":"invalid api key"}`}
-	h := newHarness(t, "crt_live_revoked", refused, refused, refused)
-	_, first := h.run("example.com")
-	_, second := h.run("example.org")
-	require.Len(t, first, 1)
-	require.Empty(t, second)
-	require.Len(t, h.fake.requests, 1)
+func TestCancelWhileWaiting(t *testing.T) {
+	r := newRun(t, nil, reply{status: http.StatusOK, interval: "20000", body: `{"hits":[],"next_cursor":""}`})
+	r.domain("example.com")
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	r.domainCtx(ctx, "example.org", 0)
+	require.Less(t, time.Since(start), time.Second)
+	require.Equal(t, 1, r.fake.count())
 }
 
 // A reply without the interval header (a proxy's 502) keeps the spacing
-// the API announced earlier, so concurrent domains do not burst.
-func TestReplyWithoutHeaderKeepsTheLearnedInterval(t *testing.T) {
-	h := newHarness(t, "crt_live_test", reply{status: http.StatusBadGateway, body: "<html>bad gateway</html>"})
-	run.interval, run.learned = 300*time.Millisecond, true
-	h.run("example.com")
-	require.Equal(t, 300*time.Millisecond, run.interval)
+// the API announced.
+func TestHeaderlessReplyKeepsTheSpacing(t *testing.T) {
+	r := newRun(t, []string{"k"},
+		reply{status: http.StatusOK, interval: "300", body: `{"hits":[],"next_cursor":""}`},
+		reply{status: http.StatusBadGateway, body: "<html>bad gateway</html>"})
+	r.domain("example.com")
+	r.domain("example.org")
+	require.Equal(t, 300*time.Millisecond, shared.account([]string{"k"}).interval)
+}
+
+func TestSpentQuotaStopsTheRun(t *testing.T) {
+	r := newRun(t, []string{"k"}, reply{status: http.StatusTooManyRequests, interval: "0",
+		headers: map[string]string{"Retry-After": "3600"},
+		body:    `{"error":"quota_exceeded","message":"Monthly quota reached."}`})
+	first := r.domain("a.com")
+	require.Empty(t, first.errs, "a spent quota is a limit, not an error")
+	for _, o := range r.domains("b.com", "c.com") {
+		require.Empty(t, o.errs)
+		require.True(t, o.stats.Skipped)
+	}
+	require.Equal(t, 1, r.fake.count())
+	require.Equal(t, []string{"Hexawatch: Monthly quota reached. https://app.hexawatch.eu/signup?ref=subfinder"}, r.notices())
+
+	// The stop lasts as long as the API's Retry-After, so a long-lived
+	// program that embeds subfinder resumes when the quota renews.
+	a := shared.account([]string{"k"})
+	require.WithinDuration(t, time.Now().Add(time.Hour), a.stoppedUntil, 5*time.Second)
+	a.stoppedUntil = time.Now().Add(-time.Second)
+	r.domain("d.com")
+	require.Equal(t, 2, r.fake.count())
+}
+
+// Before the API has announced a keyed caller's spacing, domains started
+// together may outrun it: the ones refused with Retry-After take the next
+// slots and are answered.
+func TestKeyedBurstBeforeTheFirstAnswer(t *testing.T) {
+	limited := reply{status: http.StatusTooManyRequests, interval: "100",
+		headers: map[string]string{"Retry-After": "1"}, body: `{"error":"rate_limited","message":"Slow down."}`}
+	ok := reply{status: http.StatusOK, interval: "100", body: `{"hits":[{"san":"www.a.com"},{"san":"www.b.com"},{"san":"www.c.com"}],"next_cursor":""}`}
+	r := newRun(t, []string{"k"}, ok, limited, limited, ok, ok)
+	outs := r.domains("a.com", "b.com", "c.com")
+	found := 0
+	for _, o := range outs {
+		require.Empty(t, o.errs)
+		found += len(o.names)
+	}
+	require.Equal(t, 3, found, "every domain got its answer")
+	require.Equal(t, 5, r.fake.count(), "one retry per refused domain")
+}
+
+func TestQuotaStopIsPerKey(t *testing.T) {
+	r := newRun(t, []string{"spent"}, reply{status: http.StatusTooManyRequests, interval: "0",
+		headers: map[string]string{"Retry-After": "3600"}, body: `{"error":"quota_exceeded","message":"Monthly quota reached."}`},
+		page(`{"hits":[{"san":"a.example.org"}],"next_cursor":""}`))
+	r.domain("example.com")
+	r.keys = []string{"other"}
+	require.Len(t, r.domain("example.org").names, 1)
+}
+
+func TestRefusedKeyStopsTheRunWithOneError(t *testing.T) {
+	refused := reply{status: http.StatusUnauthorized, body: `{"error":"invalid api key"}`}
+	r := newRun(t, []string{"revoked"}, refused, refused)
+	first := r.domain("example.com")
+	second := r.domain("example.org")
+	require.Len(t, first.errs, 1)
+	require.Contains(t, first.errs[0].Error(), "API key was refused")
+	require.Empty(t, second.errs)
+	require.Equal(t, 1, r.fake.count())
+}
+
+// A rate limit ends the domain, keeps its names, and pushes the next
+// request past Retry-After.
+func TestRateLimitedTwiceKeepsWhatItHas(t *testing.T) {
+	limited := reply{status: http.StatusTooManyRequests, interval: "0", headers: map[string]string{"Retry-After": "1"},
+		body: `{"error":"rate_limited","message":"Slow down."}`}
+	r := newRun(t, []string{"k"}, page(`{"hits":[{"san":"a.example.com"}],"next_cursor":"c2"}`), limited, limited)
+	start := time.Now()
+	o := r.domain("example.com")
+	require.Equal(t, []string{"a.example.com"}, o.names)
+	require.Empty(t, o.errs)
+	require.Equal(t, 3, r.fake.count(), "one retry, after Retry-After")
+	require.GreaterOrEqual(t, r.fake.at[2].Sub(r.fake.at[1]), time.Second)
+	require.Less(t, time.Since(start), 3*time.Second)
+	require.Empty(t, r.notices())
+}
+
+// A 429 without Retry-After is not the API's: nothing to wait for.
+func TestRateLimitedWithoutRetryAfterStops(t *testing.T) {
+	r := newRun(t, []string{"k"}, reply{status: http.StatusTooManyRequests, body: `{"error":"denied"}`})
+	o := r.domain("example.com")
+	require.Empty(t, o.errs)
+	require.Equal(t, 1, r.fake.count())
+}
+
+func TestNonJSONReplies(t *testing.T) {
+	r := newRun(t, []string{"k"},
+		reply{status: http.StatusOK, body: "<html>maintenance</html>"},
+		reply{status: http.StatusBadGateway, body: "<html>bad gateway</html>"})
+	o := r.domain("example.com")
+	require.Len(t, o.errs, 1)
+	require.Contains(t, o.errs[0].Error(), "not JSON")
+	o = r.domain("example.org")
+	require.Len(t, o.errs, 1)
+	require.Empty(t, o.names)
 }

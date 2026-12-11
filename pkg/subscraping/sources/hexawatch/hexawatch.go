@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,29 +19,30 @@ import (
 	"github.com/projectdiscovery/subfinder/v2/pkg/subscraping"
 )
 
-// Hexawatch (https://hexawatch.eu) indexes the public Certificate
-// Transparency logs and serves them over a JSON API. It works without a key
-// at one request every 5 seconds per IP; a key raises the rate, the page
-// size and the pagination depth. The API sends each caller's limits in
-// response headers, so this source paces itself from them instead of
-// hard-coding plan numbers.
-
-// baseURL is a variable only so tests can point the source at a fake.
-var baseURL = "https://api.hexawatch.eu"
+// Hexawatch (https://hexawatch.eu) serves the hostnames of the public
+// Certificate Transparency logs over a JSON API. It works without a key, at
+// one request every 5 seconds per IP; a key raises the rate, the page size
+// and the pagination depth. Each response states the caller's spacing in
+// X-Hexawatch-Min-Interval-Ms, and next_cursor is empty where the plan stops,
+// so the source needs no plan numbers of its own.
 
 const (
+	searchURL = "https://api.hexawatch.eu/api/search"
 	signupURL = "https://app.hexawatch.eu/signup?ref=subfinder"
 	// pageLimit asks for the largest page; the API clamps it to the plan.
 	pageLimit = 10000
-	// maxRetryWait bounds the single wait on a rate-limit answer.
-	maxRetryWait = 30 * time.Second
-	// anonymousInterval is the spacing the API enforces without a key,
-	// used when an answer does not say.
-	anonymousInterval = 5 * time.Second
+	// keylessInterval spaces keyless requests from the start. A keyed
+	// caller sends freely until the API announces its plan's spacing; the
+	// requests it refuses meanwhile come back with a Retry-After.
+	keylessInterval = 5 * time.Second
+	// maxWait bounds how long a domain waits for its turn. Past it the
+	// domain skips this source rather than hold up the rest of the run.
+	// subfinder enumerates -t domains at once (10 by default), so a default
+	// keyless run queues at most 10 × 5.25 s and never skips.
+	maxWait = time.Minute
 )
 
-// notify prints a line for the user at info level. A variable so tests can
-// read what the source says.
+// notify prints a line for the user. A variable so tests can read it.
 var notify = func(msg string) { gologger.Info().Msg(msg) }
 
 type searchResponse struct {
@@ -55,9 +57,111 @@ type searchResponse struct {
 	} `json:"upgrade_hint"`
 }
 
-type refusal struct {
-	Error   string `json:"error"`
-	Message string `json:"message"`
+// state is shared by every Source of the process: subfinder builds a new
+// Source for each domain and enumerates several domains at once, while the
+// API's spacing, a spent quota and the single notice hold for the whole run.
+type state struct {
+	mu       sync.Mutex
+	accounts map[string]*account
+	noticed  bool
+}
+
+// account is what the API enforces for one set of keys (or none).
+type account struct {
+	last         time.Time     // slot of the latest request
+	notBefore    time.Time     // set by a rate limit's Retry-After
+	interval     time.Duration // spacing between requests
+	stoppedUntil time.Time     // spent monthly quota: no requests until then
+	refused      bool          // the API refused the key: no requests this run
+}
+
+func newState() *state { return &state{accounts: map[string]*account{}} }
+
+var shared = newState()
+
+// account returns the account for these keys, creating it on first use.
+func (st *state) account(keys []string) *account {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	id := strings.Join(keys, "\n")
+	a, ok := st.accounts[id]
+	if !ok {
+		a = &account{}
+		if len(keys) == 0 {
+			a.interval = keylessInterval
+		}
+		st.accounts[id] = a
+	}
+	return a
+}
+
+// wait takes the account's next request slot and sleeps until it. It
+// returns false when the request should not go: the account is stopped
+// (also by another domain's answer during the sleep), the slot is more than
+// maxWait away, or ctx ended.
+func (a *account) wait(ctx context.Context) bool {
+	d, ok := a.turn()
+	if !ok || !sleep(ctx, d) {
+		return false
+	}
+	shared.mu.Lock()
+	defer shared.mu.Unlock()
+	return !a.stopped(time.Now())
+}
+
+// turn reserves the next request slot and returns how long until it.
+// Slots are one interval apart, plus 5 % so that network jitter never lands
+// a request early in the API's one-request bucket. They are computed from
+// the current interval, so a newly announced one applies at once.
+func (a *account) turn() (time.Duration, bool) {
+	shared.mu.Lock()
+	defer shared.mu.Unlock()
+	now := time.Now()
+	slot := latest(now, a.notBefore)
+	if !a.last.IsZero() {
+		slot = latest(slot, a.last.Add(a.interval+a.interval/20))
+	}
+	if a.stopped(now) || slot.Sub(now) > maxWait {
+		return 0, false
+	}
+	a.last = slot
+	return slot.Sub(now), true
+}
+
+// stopped reports whether the account may not send; shared.mu is held.
+func (a *account) stopped(now time.Time) bool {
+	return a.refused || now.Before(a.stoppedUntil)
+}
+
+func latest(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+// apply records an announced interval (negative: none) and f's change to
+// the account in one locked update.
+func (a *account) apply(interval time.Duration, f func(*account)) {
+	shared.mu.Lock()
+	defer shared.mu.Unlock()
+	if interval >= 0 {
+		a.interval = interval
+	}
+	if f != nil {
+		f(a)
+	}
+}
+
+// noticeOnce prints msg unless the run has already printed its one line.
+func noticeOnce(msg string) {
+	shared.mu.Lock()
+	first := !shared.noticed
+	shared.noticed = true
+	shared.mu.Unlock()
+	if first {
+		notify(msg)
+	}
 }
 
 // Source is the passive scraping agent
@@ -66,25 +170,6 @@ type Source struct {
 	stats   subscraping.Statistics
 	apiKeys []string
 }
-
-// runState is shared by every Source of the process: subfinder builds a
-// new Source for each domain of a run, but the API's spacing, a spent
-// monthly quota and the single notice line hold for the whole run.
-type runState struct {
-	pace        sync.Mutex
-	nextAllowed time.Time
-	interval    time.Duration
-	learned     bool // interval came from a response
-	// Until the first answer names the plan, one request goes out and the
-	// others wait for it on firstDone.
-	firstSent       bool
-	firstDone       chan struct{}
-	quotaSpentUntil time.Time
-	keyRefused      bool // the API refused the key (401/403): stop for the run
-	noticeOnce      sync.Once
-}
-
-var run = &runState{}
 
 // Run function returns all subdomains found with the service
 func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Session) <-chan subscraping.Result {
@@ -103,21 +188,15 @@ func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Se
 			close(results)
 		}(time.Now())
 
-		run.pace.Lock()
-		spent := now().Before(run.quotaSpentUntil) || run.keyRefused
-		run.pace.Unlock()
-		if spent {
-			stats.Skipped = true
-			return
-		}
-
+		acct := shared.account(apiKeys)
 		keys := subscraping.NewKeyRing(apiKeys)
-		var hint string
+		hint := ""
 		cursor := ""
 		for {
-			page, stop := s.fetch(ctx, session, keys, domain, cursor, &stats, results)
+			page := s.fetch(ctx, session, keys, acct, domain, cursor, &stats, results)
 			if page == nil {
-				break
+				stats.Skipped = stats.Requests == 0
+				return
 			}
 			if page.UpgradeHint != nil && hint == "" {
 				hint = fmt.Sprintf("Hexawatch: %s %s", page.UpgradeHint.Message, page.UpgradeHint.SignupURL)
@@ -137,100 +216,112 @@ func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Se
 					}
 				}
 			}
-			if stop || page.NextCursor == "" {
+			if page.NextCursor == "" {
 				break
 			}
 			cursor = page.NextCursor
 		}
 
-		// One line per run, after the results: the API's hint if it gave
+		// One line per run, after the results: the API's hint when it gave
 		// one, otherwise, without a key, what a key would change.
 		switch {
 		case hint != "":
-			run.noticeOnce.Do(func() { notify(hint) })
+			noticeOnce(hint)
 		case keys.Empty():
-			run.noticeOnce.Do(func() {
-				notify(fmt.Sprintf("Hexawatch: used without a key, at one request every %s. A free key (no card) or a paid plan goes faster and deeper: %s", s.intervalText(), signupURL))
-			})
+			noticeOnce(fmt.Sprintf("Hexawatch: used without a key, at one request every %s. A free key (no card) or a paid plan goes faster and deeper: %s", keylessInterval, signupURL))
 		}
 	}()
 
 	return results
 }
 
-// fetch gets one page, pacing and retrying once on a rate limit. It returns
-// nil when the run for this domain should end; stop reports that the page is
-// the last one this domain gets.
-func (s *Source) fetch(ctx context.Context, session *subscraping.Session, keys *subscraping.KeyRing[string], domain, cursor string, stats *subscraping.Statistics, results chan<- subscraping.Result) (*searchResponse, bool) {
+// fetch gets one page. It returns nil when this domain should stop.
+func (s *Source) fetch(ctx context.Context, session *subscraping.Session, keys *subscraping.KeyRing[string], acct *account, domain, cursor string, stats *subscraping.Statistics, results chan<- subscraping.Result) *searchResponse {
 	q := url.Values{"q": {"*." + domain}, "limit": {strconv.Itoa(pageLimit)}, "client": {"subfinder"}}
 	if cursor != "" {
 		q.Set("cursor", cursor)
 	}
-	reqURL := baseURL + "/api/search?" + q.Encode()
-
-	for attempt := 0; attempt < 2; attempt++ {
-		if err := s.waitTurn(ctx); err != nil {
-			return nil, true
+	// A rate-limited page is tried once more, in the first slot after the
+	// API's Retry-After.
+	for range 2 {
+		if !acct.wait(ctx) {
+			gologger.Debug().Msgf("hexawatch: no request slot for %s within %s, or the run stopped", domain, maxWait)
+			return nil
 		}
 		resp, err := keys.Do(session, func(key string) (*http.Response, error) {
 			stats.Requests++
-			return session.Get(ctx, reqURL, "", authHeader(key))
+			return session.Get(ctx, searchURL+"?"+q.Encode(), "", headers(key))
 		})
-		if resp != nil {
-			s.learnInterval(resp.Header, keys.Empty())
-		} else {
-			s.noAnswer(keys.Empty())
-		}
-		var statusErr *subscraping.StatusCodeError
-		switch {
-		case err == nil:
-			var page searchResponse
-			decErr := jsoniter.NewDecoder(resp.Body).Decode(&page)
-			session.DiscardHTTPResponse(resp)
-			if decErr != nil {
-				s.fail(results, stats, decErr)
-				return nil, true
-			}
-			return &page, false
-		case resp != nil && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusTooManyRequests:
-			var why refusal
-			_ = jsoniter.NewDecoder(resp.Body).Decode(&why)
-			retry, canRetry := retryAfter(resp.Header)
-			session.DiscardHTTPResponse(resp)
-			if why.Error == "quota_exceeded" {
-				run.pace.Lock()
-				run.quotaSpentUntil = now().Add(quotaStop(resp.Header))
-				run.pace.Unlock()
-				run.noticeOnce.Do(func() { notify("Hexawatch: " + why.Message + " " + signupURL) })
-				return nil, true
-			}
-			if attempt == 0 && canRetry {
-				gologger.Debug().Msgf("hexawatch: rate limited, retrying in %s", retry)
-				if !sleep(ctx, retry) {
-					return nil, true
-				}
-				continue
-			}
-			gologger.Debug().Msg("hexawatch: still rate limited, keeping what we have")
-			return nil, true
-		case resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden):
-			session.DiscardHTTPResponse(resp)
-			run.pace.Lock()
-			already := run.keyRefused
-			run.keyRefused = true
-			run.pace.Unlock()
-			if already {
-				return nil, true
-			}
-			s.fail(results, stats, fmt.Errorf("the Hexawatch API key was refused (%d); check it or remove it to run without a key", resp.StatusCode))
-			return nil, true
-		default:
-			session.DiscardHTTPResponse(resp)
-			s.fail(results, stats, err)
-			return nil, true
+		page, retry := s.read(acct, domain, resp, err, stats, results)
+		session.DiscardHTTPResponse(resp)
+		if !retry {
+			return page
 		}
 	}
-	return nil, true
+	return nil
+}
+
+// read handles one response; retry reports a rate limit worth one more try.
+// Each path records what the response says about the account (its spacing,
+// a stop) in a single apply, so a domain taking its turn meanwhile never
+// sees half of it.
+func (s *Source) read(acct *account, domain string, resp *http.Response, err error, stats *subscraping.Statistics, results chan<- subscraping.Result) (*searchResponse, bool) {
+	status, interval, retryIn := 0, time.Duration(-1), time.Duration(-1)
+	if resp != nil {
+		status, retryIn = resp.StatusCode, retryAfter(resp.Header)
+		// A reply without the header (a proxy's error page) keeps the spacing.
+		if ms, convErr := strconv.Atoi(resp.Header.Get("X-Hexawatch-Min-Interval-Ms")); convErr == nil && ms >= 0 {
+			interval = time.Duration(ms) * time.Millisecond
+		}
+	}
+
+	switch status {
+	case http.StatusTooManyRequests:
+		var why struct {
+			Error   string `json:"error"`
+			Message string `json:"message"`
+		}
+		_ = jsoniter.NewDecoder(resp.Body).Decode(&why)
+		if why.Error == "quota_exceeded" {
+			// Retry-After is the time to the quota's renewal (at most a day),
+			// so a long-lived program that embeds subfinder resumes then.
+			if retryIn <= 0 || retryIn > 24*time.Hour {
+				retryIn = 24 * time.Hour
+			}
+			acct.apply(interval, func(a *account) { a.stoppedUntil = time.Now().Add(retryIn) })
+			noticeOnce("Hexawatch: " + why.Message + " " + signupURL)
+			return nil, false
+		}
+		// Without Retry-After the 429 is not the API's: nothing to wait for.
+		acct.apply(interval, func(a *account) {
+			if retryIn >= 0 {
+				a.notBefore = latest(a.notBefore, time.Now().Add(retryIn))
+			}
+		})
+		gologger.Debug().Msgf("hexawatch: rate limited on %s", domain)
+		return nil, retryIn >= 0
+	case http.StatusUnauthorized, http.StatusForbidden:
+		first := false
+		acct.apply(interval, func(a *account) { first, a.refused = !a.refused, true })
+		if first {
+			s.fail(results, stats, fmt.Errorf("the Hexawatch API key was refused (%d); check it, or remove it to run without a key", status))
+		}
+		return nil, false
+	}
+
+	acct.apply(interval, nil)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			s.fail(results, stats, err)
+		}
+		return nil, false
+	}
+	page := &searchResponse{}
+	if jsoniter.NewDecoder(resp.Body).Decode(page) != nil {
+		s.fail(results, stats, fmt.Errorf("hexawatch sent a reply that is not JSON (status %d)", status))
+		return nil, false
+	}
+	return page, false
 }
 
 func (s *Source) fail(results chan<- subscraping.Result, stats *subscraping.Statistics, err error) {
@@ -238,140 +329,13 @@ func (s *Source) fail(results chan<- subscraping.Result, stats *subscraping.Stat
 	stats.Errors++
 }
 
-// waitTurn sleeps until the API's interval since the previous request has
-// passed. Requests are spaced across every domain of the run, including
-// domains enumerated at the same time.
-func (s *Source) waitTurn(ctx context.Context) error {
-	run.pace.Lock()
-	if !run.learned {
-		if !run.firstSent {
-			run.firstSent = true
-			run.nextAllowed = time.Now()
-			run.pace.Unlock()
-			return nil
-		}
-		if run.firstDone == nil {
-			run.firstDone = make(chan struct{})
-		}
-		done := run.firstDone
-		run.pace.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-done:
-		}
-		run.pace.Lock()
-	}
-	// Reserve the next slot under the lock, so concurrent domains queue
-	// one interval apart instead of firing together. The API's bucket
-	// holds one request: leave 5 % so network jitter never lands one early.
-	slot := time.Now()
-	if run.nextAllowed.After(slot) {
-		slot = run.nextAllowed
-	}
-	run.nextAllowed = slot.Add(run.interval + run.interval/20)
-	run.pace.Unlock()
-	if !sleep(ctx, time.Until(slot)) {
-		return ctx.Err()
-	}
-	run.pace.Lock()
-	spent := now().Before(run.quotaSpentUntil) || run.keyRefused
-	run.pace.Unlock()
-	if spent {
-		return errQuotaSpent
-	}
-	return nil
-}
-
-// errQuotaSpent ends a waiting request when the run was stopped meanwhile
-// (quota spent or key refused).
-var errQuotaSpent = errors.New("hexawatch: stopped for this run")
-
-// learnInterval reads the caller's spacing from the response; without the
-// header a keyless caller keeps the anonymous spacing.
-func (s *Source) learnInterval(h http.Header, keyless bool) {
-	interval := time.Duration(0)
-	if keyless {
-		interval = anonymousInterval
-	}
-	ms, err := strconv.Atoi(h.Get("X-Hexawatch-Min-Interval-Ms"))
-	announced := err == nil && ms >= 0
-	if announced {
-		interval = time.Duration(ms) * time.Millisecond
-	}
-	run.pace.Lock()
-	defer run.pace.Unlock()
-	if !announced && run.learned {
-		// a reply that is not the API's (a proxy's 502): keep what the API said
-		return
-	}
-	if extra := interval - run.interval; extra > 0 {
-		run.nextAllowed = run.nextAllowed.Add(extra + extra/20)
-	}
-	run.interval = interval
-	run.answered()
-}
-
-// noAnswer releases the requests waiting on the first answer when it never
-// came (network error): they fall back to the default spacing.
-func (s *Source) noAnswer(keyless bool) {
-	run.pace.Lock()
-	learned := run.learned
-	run.pace.Unlock()
-	if !learned {
-		s.learnInterval(http.Header{}, keyless)
-	}
-}
-
-// answered marks the plan's spacing as known; run.pace is held.
-func (r *runState) answered() {
-	if !r.learned {
-		r.learned = true
-		if r.firstDone != nil {
-			close(r.firstDone)
-		}
-	}
-}
-
-func (s *Source) intervalText() string {
-	run.pace.Lock()
-	d := run.interval
-	run.pace.Unlock()
-	if d <= 0 {
-		d = anonymousInterval
-	}
-	if d%time.Second == 0 {
-		if d == time.Second {
-			return "second"
-		}
-		return fmt.Sprintf("%d seconds", d/time.Second)
-	}
-	return fmt.Sprintf("%.1f seconds", d.Seconds())
-}
-
-// retryAfter reads the API's Retry-After. Without one (a proxy's 429, not
-// the API's) there is nothing to wait for: the source stops instead.
-// quotaStop is how long a spent monthly quota stops the source: the API's
-// Retry-After (at most a day), so a long-lived program resumes next month.
-func quotaStop(h http.Header) time.Duration {
-	if secs, err := strconv.Atoi(h.Get("Retry-After")); err == nil && secs > 0 && secs < 86400 {
-		return time.Duration(secs) * time.Second
-	}
-	return 24 * time.Hour
-}
-
-// now is the clock for the quota stop; tests move it.
-var now = time.Now
-
-func retryAfter(h http.Header) (time.Duration, bool) {
+// retryAfter reads Retry-After in seconds; -1 when there is none.
+func retryAfter(h http.Header) time.Duration {
 	secs, err := strconv.Atoi(h.Get("Retry-After"))
 	if err != nil || secs < 0 {
-		return 0, false
+		return -1
 	}
-	if d := time.Duration(secs) * time.Second; d < maxRetryWait {
-		return d, true
-	}
-	return maxRetryWait, true
+	return time.Duration(secs) * time.Second
 }
 
 func sleep(ctx context.Context, d time.Duration) bool {
@@ -388,11 +352,12 @@ func sleep(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func authHeader(key string) map[string]string {
-	if key == "" {
-		return map[string]string{"Accept": "application/json"}
+func headers(key string) map[string]string {
+	h := map[string]string{"Accept": "application/json"}
+	if key != "" {
+		h["Authorization"] = "Bearer " + key
 	}
-	return map[string]string{"Accept": "application/json", "Authorization": "Bearer " + key}
+	return h
 }
 
 // Name returns the name of the source
