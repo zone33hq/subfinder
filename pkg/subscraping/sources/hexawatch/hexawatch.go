@@ -77,10 +77,10 @@ type runState struct {
 	learned     bool // interval came from a response
 	// Until the first answer names the plan, one request goes out and the
 	// others wait for it on firstDone.
-	firstSent  bool
-	firstDone  chan struct{}
-	quotaSpent bool
-	noticeOnce sync.Once
+	firstSent       bool
+	firstDone       chan struct{}
+	quotaSpentUntil time.Time
+	noticeOnce      sync.Once
 }
 
 var run = &runState{}
@@ -103,7 +103,7 @@ func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Se
 		}(time.Now())
 
 		run.pace.Lock()
-		spent := run.quotaSpent
+		spent := now().Before(run.quotaSpentUntil)
 		run.pace.Unlock()
 		if spent {
 			stats.Skipped = true
@@ -198,7 +198,7 @@ func (s *Source) fetch(ctx context.Context, session *subscraping.Session, keys *
 			session.DiscardHTTPResponse(resp)
 			if why.Error == "quota_exceeded" {
 				run.pace.Lock()
-				run.quotaSpent = true
+				run.quotaSpentUntil = now().Add(quotaStop(resp.Header))
 				run.pace.Unlock()
 				run.noticeOnce.Do(func() { notify("Hexawatch: " + why.Message + " " + signupURL) })
 				return nil, true
@@ -267,7 +267,7 @@ func (s *Source) waitTurn(ctx context.Context) error {
 		return ctx.Err()
 	}
 	run.pace.Lock()
-	spent := run.quotaSpent
+	spent := now().Before(run.quotaSpentUntil)
 	run.pace.Unlock()
 	if spent {
 		return errQuotaSpent
@@ -335,6 +335,18 @@ func (s *Source) intervalText() string {
 
 // retryAfter reads the API's Retry-After. Without one (a proxy's 429, not
 // the API's) there is nothing to wait for: the source stops instead.
+// quotaStop is how long a spent monthly quota stops the source: the API's
+// Retry-After (at most a day), so a long-lived program resumes next month.
+func quotaStop(h http.Header) time.Duration {
+	if secs, err := strconv.Atoi(h.Get("Retry-After")); err == nil && secs > 0 && secs < 86400 {
+		return time.Duration(secs) * time.Second
+	}
+	return 24 * time.Hour
+}
+
+// now is the clock for the quota stop; tests move it.
+var now = time.Now
+
 func retryAfter(h http.Header) (time.Duration, bool) {
 	secs, err := strconv.Atoi(h.Get("Retry-After"))
 	if err != nil || secs < 0 {

@@ -324,3 +324,22 @@ func TestConcurrentKeyedFirstRequestsWaitForTheFirstAnswer(t *testing.T) {
 	runConcurrently(h, "example.com", "example.org")
 	require.Len(t, h.fake.requests, 1)
 }
+
+// Programs that embed subfinder live longer than a month: a spent quota
+// stops the source until the API's Retry-After, not for good.
+func TestQuotaStopEndsWhenRetryAfterRunsOut(t *testing.T) {
+	quota := reply{status: http.StatusTooManyRequests,
+		body:    `{"error":"quota_exceeded","message":"Monthly cap reached.","retry_after_seconds":3600}`,
+		headers: map[string]string{"Retry-After": "3600", "X-Hexawatch-Min-Interval-Ms": "0"}}
+	fine := reply{status: http.StatusOK, body: `{"hits":[{"san":"a.example.com"}],"next_cursor":""}`, headers: map[string]string{"X-Hexawatch-Min-Interval-Ms": "0"}}
+	h := newHarness(t, "crt_live_test", quota, fine)
+	clock := time.Now()
+	now = func() time.Time { return clock }
+	t.Cleanup(func() { now = time.Now })
+	h.run("example.com")
+	h.run("example.com")
+	require.Len(t, h.fake.requests, 1, "still spent")
+	clock = clock.Add(3601 * time.Second)
+	names, _ := h.run("example.com")
+	require.Equal(t, []string{"a.example.com"}, names)
+}
