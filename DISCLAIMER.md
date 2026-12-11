@@ -7,6 +7,7 @@ Subfinder leverages multiple open APIs, it is developed for individuals to help 
 - certspotter: https://sslmate.com/terms
 - crt.name: https://crt.name/
 - dnsdumpster: https://hackertarget.com/terms
+- Hexawatch: https://hexawatch.eu/terms/
 - Google Transparency: https://policies.google.com/terms
 - Alienvault: https://www.alienvault.com/terms/website-terms-of-use07may2018
 - Subdomain Center: https://www.subdomain.center/
