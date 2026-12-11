@@ -1,0 +1,228 @@
+package hexawatch
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/projectdiscovery/subfinder/v2/pkg/subscraping"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type immediateLimiter struct{}
+
+func (immediateLimiter) Wait(ctx context.Context, _ string) error { return ctx.Err() }
+
+// reply is one canned API answer.
+type reply struct {
+	status  int
+	body    string
+	headers map[string]string
+}
+
+func ok(body string) reply {
+	return reply{status: http.StatusOK, body: body, headers: map[string]string{"X-Hexawatch-Min-Interval-Ms": "0"}}
+}
+
+// fake serves replies in order and records the requests.
+type fake struct {
+	mu       sync.Mutex
+	replies  []reply
+	requests []*http.Request
+	at       []time.Time
+}
+
+func (f *fake) roundTrip(req *http.Request) (*http.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, req)
+	f.at = append(f.at, time.Now())
+	r := reply{status: http.StatusInternalServerError, body: "no more replies"}
+	if len(f.replies) > 0 {
+		r, f.replies = f.replies[0], f.replies[1:]
+	}
+	h := http.Header{}
+	for k, v := range r.headers {
+		h.Set(k, v)
+	}
+	return &http.Response{StatusCode: r.status, Body: io.NopCloser(strings.NewReader(r.body)), Header: h, Request: req}, nil
+}
+
+// harness runs a Source against a fake and captures what it tells the user.
+type harness struct {
+	t      *testing.T
+	source *Source
+	fake   *fake
+	notes  []string
+}
+
+func newHarness(t *testing.T, key string, replies ...reply) *harness {
+	h := &harness{t: t, source: &Source{}, fake: &fake{replies: replies}}
+	if key != "" {
+		h.source.AddApiKeys([]string{key})
+	}
+	prev := notify
+	notify = func(msg string) { h.notes = append(h.notes, msg) }
+	t.Cleanup(func() { notify = prev })
+	return h
+}
+
+func (h *harness) run(domain string) (names []string, errs []error) {
+	h.t.Helper()
+	session := &subscraping.Session{
+		Client:         &http.Client{Transport: roundTripFunc(h.fake.roundTrip)},
+		RequestLimiter: immediateLimiter{},
+	}
+	extractor, err := subscraping.NewSubdomainExtractor(domain)
+	require.NoError(h.t, err)
+	session.Extractor = extractor
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ctx = context.WithValue(ctx, subscraping.CtxSourceArg, h.source.Name())
+	for r := range h.source.Run(ctx, domain, session) {
+		switch r.Type {
+		case subscraping.Subdomain:
+			names = append(names, r.Value)
+		case subscraping.Error:
+			errs = append(errs, r.Error)
+		}
+	}
+	return names, errs
+}
+
+const keylessHeaders = "5000"
+
+func anon(body string) reply {
+	return reply{status: http.StatusOK, body: body, headers: map[string]string{"X-Hexawatch-Plan": "anonymous", "X-Hexawatch-Min-Interval-Ms": keylessHeaders}}
+}
+
+func TestKeylessSinglePage(t *testing.T) {
+	h := newHarness(t, "", anon(`{"hits":[{"san":"a.example.com"},{"san":"*.b.example.com"}],"next_cursor":""}`))
+	names, errs := h.run("example.com")
+	require.Empty(t, errs)
+	require.ElementsMatch(t, []string{"a.example.com", "*.b.example.com"}, names) // the runner strips "*." for every source
+	require.Len(t, h.fake.requests, 1)
+	q := h.fake.requests[0].URL.Query()
+	require.Equal(t, "api.hexawatch.eu", h.fake.requests[0].URL.Host)
+	require.Equal(t, "*.example.com", q.Get("q"))
+	require.Equal(t, "10000", q.Get("limit"))
+	require.Equal(t, "subfinder", q.Get("client"))
+	require.Empty(t, q.Get("cursor"))
+	require.Empty(t, h.fake.requests[0].Header.Get("Authorization"))
+}
+
+func TestKeyedFollowsCursorUntilBlank(t *testing.T) {
+	h := newHarness(t, "crt_live_test",
+		ok(`{"hits":[{"san":"a.example.com"}],"next_cursor":"c1"}`),
+		ok(`{"hits":[{"san":"b.example.com"}],"next_cursor":""}`))
+	names, errs := h.run("example.com")
+	require.Empty(t, errs)
+	require.Equal(t, []string{"a.example.com", "b.example.com"}, names)
+	require.Len(t, h.fake.requests, 2)
+	require.Equal(t, "c1", h.fake.requests[1].URL.Query().Get("cursor"))
+	require.Equal(t, "Bearer crt_live_test", h.fake.requests[1].Header.Get("Authorization"))
+	require.Empty(t, h.notes, "a keyed run without a hint prints nothing")
+}
+
+func TestPacingFollowsTheHeader(t *testing.T) {
+	paced := func(body string) reply {
+		return reply{status: http.StatusOK, body: body, headers: map[string]string{"X-Hexawatch-Min-Interval-Ms": "120"}}
+	}
+	h := newHarness(t, "crt_live_test",
+		paced(`{"hits":[],"next_cursor":"c1"}`),
+		paced(`{"hits":[],"next_cursor":""}`))
+	h.run("example.com")
+	require.Len(t, h.fake.at, 2)
+	require.GreaterOrEqual(t, h.fake.at[1].Sub(h.fake.at[0]), 120*time.Millisecond)
+}
+
+func rateLimited() reply {
+	return reply{status: http.StatusTooManyRequests, body: `{"error":"rate_limited","message":"slow down","retry_after_seconds":1}`,
+		headers: map[string]string{"Retry-After": "0", "X-Hexawatch-Min-Interval-Ms": "0"}}
+}
+
+func TestRateLimitedRetriesOnce(t *testing.T) {
+	h := newHarness(t, "crt_live_test", rateLimited(), ok(`{"hits":[{"san":"a.example.com"}],"next_cursor":""}`))
+	names, errs := h.run("example.com")
+	require.Empty(t, errs)
+	require.Equal(t, []string{"a.example.com"}, names)
+	require.Len(t, h.fake.requests, 2)
+}
+
+func TestRateLimitedTwiceStopsAndKeepsResults(t *testing.T) {
+	h := newHarness(t, "crt_live_test",
+		ok(`{"hits":[{"san":"a.example.com"}],"next_cursor":"c1"}`),
+		rateLimited(), rateLimited())
+	names, errs := h.run("example.com")
+	require.Empty(t, errs, "a rate limit is not an error for the user")
+	require.Equal(t, []string{"a.example.com"}, names)
+	require.Len(t, h.fake.requests, 3)
+}
+
+func TestQuotaExceededStopsForTheRun(t *testing.T) {
+	quota := reply{status: http.StatusTooManyRequests,
+		body:    `{"error":"quota_exceeded","message":"You've used the 500 anonymous requests allowed per IP this month.","retry_after_seconds":86000}`,
+		headers: map[string]string{"Retry-After": "86000"}}
+	h := newHarness(t, "", quota)
+	names, errs := h.run("example.com")
+	require.Empty(t, names)
+	require.Empty(t, errs)
+	names, errs = h.run("example.org")
+	require.Empty(t, names)
+	require.Empty(t, errs)
+	require.Len(t, h.fake.requests, 1, "no request after the quota is spent")
+	require.Len(t, h.notes, 1)
+	require.Contains(t, h.notes[0], "500 anonymous requests")
+}
+
+func TestHintPrintedOncePerRun(t *testing.T) {
+	hinted := anon(`{"hits":[{"san":"a.example.com"}],"next_cursor":"","upgrade_hint":{"reason":"truncated","message":"Showing the first 1,000 names.","signup_url":"https://app.hexawatch.eu/signup?ref=subfinder"}}`)
+	hinted.headers["X-Hexawatch-Min-Interval-Ms"] = "0"
+	h := newHarness(t, "", hinted, hinted)
+	h.run("example.com")
+	h.run("example.org")
+	require.Equal(t, []string{"Hexawatch: Showing the first 1,000 names. https://app.hexawatch.eu/signup?ref=subfinder"}, h.notes)
+}
+
+func TestKeylessLineOncePerRun(t *testing.T) {
+	empty := anon(`{"hits":[],"next_cursor":""}`)
+	h := newHarness(t, "", empty)
+	names, errs := h.run("example.com")
+	require.Empty(t, names)
+	require.Empty(t, errs)
+	require.Equal(t, []string{"Hexawatch: used without a key, at one request every 5 seconds. A free key (no card) or a paid plan goes faster and deeper: https://app.hexawatch.eu/signup?ref=subfinder"}, h.notes)
+}
+
+func TestNonJSONReplyIsOneError(t *testing.T) {
+	h := newHarness(t, "crt_live_test", reply{status: http.StatusBadGateway, body: "<html>502 Bad Gateway</html>"})
+	names, errs := h.run("example.com")
+	require.Empty(t, names)
+	require.Len(t, errs, 1)
+}
+
+func TestRefusedKeyIsOneError(t *testing.T) {
+	h := newHarness(t, "crt_live_revoked", reply{status: http.StatusUnauthorized, body: `{"error":"invalid api key"}`})
+	_, errs := h.run("example.com")
+	require.Len(t, errs, 1)
+	require.Contains(t, errs[0].Error(), "API key was refused")
+	require.Len(t, h.fake.requests, 1)
+}
+
+func TestRateLimitedWithoutRetryAfterStops(t *testing.T) {
+	h := newHarness(t, "crt_live_test", reply{status: http.StatusTooManyRequests, body: "Too Many Requests"})
+	start := time.Now()
+	names, errs := h.run("example.com")
+	require.Empty(t, names)
+	require.Empty(t, errs)
+	require.Len(t, h.fake.requests, 1)
+	require.Less(t, time.Since(start), time.Second)
+}
