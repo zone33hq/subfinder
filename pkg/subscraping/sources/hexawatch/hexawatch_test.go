@@ -343,3 +343,24 @@ func TestQuotaStopEndsWhenRetryAfterRunsOut(t *testing.T) {
 	names, _ := h.run("example.com")
 	require.Equal(t, []string{"a.example.com"}, names)
 }
+
+// A revoked key is refused once: later domains of the run skip quietly
+// instead of each sending a request and printing the same warning.
+func TestRefusedKeyStopsTheRun(t *testing.T) {
+	refused := reply{status: http.StatusUnauthorized, body: `{"error":"invalid api key"}`}
+	h := newHarness(t, "crt_live_revoked", refused, refused, refused)
+	_, first := h.run("example.com")
+	_, second := h.run("example.org")
+	require.Len(t, first, 1)
+	require.Empty(t, second)
+	require.Len(t, h.fake.requests, 1)
+}
+
+// A reply without the interval header (a proxy's 502) keeps the spacing
+// the API announced earlier, so concurrent domains do not burst.
+func TestReplyWithoutHeaderKeepsTheLearnedInterval(t *testing.T) {
+	h := newHarness(t, "crt_live_test", reply{status: http.StatusBadGateway, body: "<html>bad gateway</html>"})
+	run.interval, run.learned = 300*time.Millisecond, true
+	h.run("example.com")
+	require.Equal(t, 300*time.Millisecond, run.interval)
+}

@@ -80,6 +80,7 @@ type runState struct {
 	firstSent       bool
 	firstDone       chan struct{}
 	quotaSpentUntil time.Time
+	keyRefused      bool // the API refused the key (401/403): stop for the run
 	noticeOnce      sync.Once
 }
 
@@ -103,7 +104,7 @@ func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Se
 		}(time.Now())
 
 		run.pace.Lock()
-		spent := now().Before(run.quotaSpentUntil)
+		spent := now().Before(run.quotaSpentUntil) || run.keyRefused
 		run.pace.Unlock()
 		if spent {
 			stats.Skipped = true
@@ -214,6 +215,13 @@ func (s *Source) fetch(ctx context.Context, session *subscraping.Session, keys *
 			return nil, true
 		case resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden):
 			session.DiscardHTTPResponse(resp)
+			run.pace.Lock()
+			already := run.keyRefused
+			run.keyRefused = true
+			run.pace.Unlock()
+			if already {
+				return nil, true
+			}
 			s.fail(results, stats, fmt.Errorf("the Hexawatch API key was refused (%d); check it or remove it to run without a key", resp.StatusCode))
 			return nil, true
 		default:
@@ -267,7 +275,7 @@ func (s *Source) waitTurn(ctx context.Context) error {
 		return ctx.Err()
 	}
 	run.pace.Lock()
-	spent := now().Before(run.quotaSpentUntil)
+	spent := now().Before(run.quotaSpentUntil) || run.keyRefused
 	run.pace.Unlock()
 	if spent {
 		return errQuotaSpent
@@ -275,7 +283,9 @@ func (s *Source) waitTurn(ctx context.Context) error {
 	return nil
 }
 
-var errQuotaSpent = errors.New("hexawatch: monthly quota spent")
+// errQuotaSpent ends a waiting request when the run was stopped meanwhile
+// (quota spent or key refused).
+var errQuotaSpent = errors.New("hexawatch: stopped for this run")
 
 // learnInterval reads the caller's spacing from the response; without the
 // header a keyless caller keeps the anonymous spacing.
@@ -284,11 +294,17 @@ func (s *Source) learnInterval(h http.Header, keyless bool) {
 	if keyless {
 		interval = anonymousInterval
 	}
-	if ms, err := strconv.Atoi(h.Get("X-Hexawatch-Min-Interval-Ms")); err == nil && ms >= 0 {
+	ms, err := strconv.Atoi(h.Get("X-Hexawatch-Min-Interval-Ms"))
+	announced := err == nil && ms >= 0
+	if announced {
 		interval = time.Duration(ms) * time.Millisecond
 	}
 	run.pace.Lock()
 	defer run.pace.Unlock()
+	if !announced && run.learned {
+		// a reply that is not the API's (a proxy's 502): keep what the API said
+		return
+	}
 	if extra := interval - run.interval; extra > 0 {
 		run.nextAllowed = run.nextAllowed.Add(extra + extra/20)
 	}
