@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -73,7 +74,9 @@ func newHarness(t *testing.T, key string, replies ...reply) *harness {
 	prev := notify
 	notify = func(msg string) { h.notes = append(h.notes, msg) }
 	run = &runState{} // each test is a fresh subfinder run
-	t.Cleanup(func() { notify = prev })
+	prevInterval := anonymousInterval
+	anonymousInterval = 20 * time.Millisecond // spacing before the first response
+	t.Cleanup(func() { notify = prev; anonymousInterval = prevInterval })
 	return h
 }
 
@@ -249,5 +252,57 @@ func TestOneNoticeAcrossSourceInstances(t *testing.T) {
 	h.run("example.com")
 	h.source = &Source{}
 	h.run("example.org")
+	require.Len(t, h.notes, 1)
+}
+
+// subfinder enumerates several domains at once (-t, default 10): the runs
+// share one spacing and one quota.
+func runConcurrently(h *harness, domains ...string) {
+	var wg sync.WaitGroup
+	for _, d := range domains {
+		wg.Add(1)
+		go func() { defer wg.Done(); h.run(d) }()
+	}
+	wg.Wait()
+}
+
+func gaps(at []time.Time) []time.Duration {
+	sorted := append([]time.Time(nil), at...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Before(sorted[j]) })
+	var out []time.Duration
+	for i := 1; i < len(sorted); i++ {
+		out = append(out, sorted[i].Sub(sorted[i-1]))
+	}
+	return out
+}
+
+func TestConcurrentDomainsKeepTheSpacing(t *testing.T) {
+	paced := reply{status: http.StatusOK, body: `{"hits":[],"next_cursor":""}`, headers: map[string]string{"X-Hexawatch-Min-Interval-Ms": "150"}}
+	h := newHarness(t, "crt_live_test", paced, paced, paced)
+	run.interval = 150 * time.Millisecond
+	runConcurrently(h, "example.com", "example.org", "example.net")
+	require.Len(t, h.fake.at, 3)
+	for _, g := range gaps(h.fake.at) {
+		require.GreaterOrEqual(t, g, 140*time.Millisecond)
+	}
+}
+
+func TestConcurrentKeylessFirstRequestsAreSpaced(t *testing.T) {
+	empty := reply{status: http.StatusOK, body: `{"hits":[],"next_cursor":""}`, headers: map[string]string{"X-Hexawatch-Min-Interval-Ms": "150"}}
+	h := newHarness(t, "", empty, empty)
+	anonymousInterval = 150 * time.Millisecond
+	runConcurrently(h, "example.com", "example.org")
+	require.Len(t, h.fake.at, 2)
+	require.GreaterOrEqual(t, gaps(h.fake.at)[0], 140*time.Millisecond)
+}
+
+func TestConcurrentDomainsStopAfterTheQuota(t *testing.T) {
+	quota := reply{status: http.StatusTooManyRequests,
+		body:    `{"error":"quota_exceeded","message":"Monthly cap reached.","retry_after_seconds":86000}`,
+		headers: map[string]string{"Retry-After": "86000", "X-Hexawatch-Min-Interval-Ms": "50"}}
+	h := newHarness(t, "crt_live_test", quota, quota, quota)
+	run.interval = 50 * time.Millisecond
+	runConcurrently(h, "example.com", "example.org", "example.net")
+	require.Len(t, h.fake.requests, 1)
 	require.Len(t, h.notes, 1)
 }

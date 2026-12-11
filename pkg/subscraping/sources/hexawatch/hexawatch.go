@@ -32,12 +32,13 @@ const (
 	signupURL = "https://app.hexawatch.eu/signup?ref=subfinder"
 	// pageLimit asks for the largest page; the API clamps it to the plan.
 	pageLimit = 10000
-	// anonymousInterval is the spacing the API enforces without a key,
-	// used until a response says otherwise.
-	anonymousInterval = 5 * time.Second
 	// maxRetryWait bounds the single wait on a rate-limit answer.
 	maxRetryWait = 30 * time.Second
 )
+
+// anonymousInterval is the spacing the API enforces without a key, used
+// until a response says otherwise. A variable only so tests can shorten it.
+var anonymousInterval = 5 * time.Second
 
 // notify prints a line for the user at info level. A variable so tests can
 // read what the source says.
@@ -74,6 +75,7 @@ type runState struct {
 	pace        sync.Mutex
 	nextAllowed time.Time
 	interval    time.Duration
+	learned     bool // interval came from a response
 	quotaSpent  bool
 	noticeOnce  sync.Once
 }
@@ -163,7 +165,7 @@ func (s *Source) fetch(ctx context.Context, session *subscraping.Session, keys *
 	reqURL := baseURL + "/api/search?" + q.Encode()
 
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := s.waitTurn(ctx); err != nil {
+		if err := s.waitTurn(ctx, keys.Empty()); err != nil {
 			return nil, true
 		}
 		resp, err := keys.Do(session, func(key string) (*http.Response, error) {
@@ -225,19 +227,33 @@ func (s *Source) fail(results chan<- subscraping.Result, stats *subscraping.Stat
 
 // waitTurn sleeps until the API's interval since the previous request has
 // passed. Requests are spaced across every domain of the run.
-func (s *Source) waitTurn(ctx context.Context) error {
+func (s *Source) waitTurn(ctx context.Context, keyless bool) error {
+	// Reserve the next slot under the lock, so domains enumerated at the
+	// same time queue one interval apart instead of firing together.
 	run.pace.Lock()
-	wait := time.Until(run.nextAllowed)
+	slot := time.Now()
+	if run.nextAllowed.After(slot) {
+		slot = run.nextAllowed
+	}
 	interval := run.interval
+	if !run.learned && keyless {
+		interval = anonymousInterval
+	}
+	run.nextAllowed = slot.Add(interval)
 	run.pace.Unlock()
-	if wait > 0 && !sleep(ctx, wait) {
+	if !sleep(ctx, time.Until(slot)) {
 		return ctx.Err()
 	}
 	run.pace.Lock()
-	run.nextAllowed = time.Now().Add(interval)
+	spent := run.quotaSpent
 	run.pace.Unlock()
+	if spent {
+		return errQuotaSpent
+	}
 	return nil
 }
+
+var errQuotaSpent = errors.New("hexawatch: monthly quota spent")
 
 // learnInterval reads the caller's spacing from the response; without the
 // header a keyless caller keeps the anonymous spacing.
@@ -254,6 +270,7 @@ func (s *Source) learnInterval(h http.Header, keyless bool) {
 		run.nextAllowed = run.nextAllowed.Add(extra)
 	}
 	run.interval = interval
+	run.learned = true
 	run.pace.Unlock()
 }
 
