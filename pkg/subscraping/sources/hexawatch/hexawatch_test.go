@@ -92,9 +92,9 @@ func TestHexawatchSource_Keyless(t *testing.T) {
 		assert.Empty(t, r.URL.Query().Get("cursor"))
 		assert.Empty(t, r.Header.Get("Authorization"))
 		_, _ = fmt.Fprint(w, `{"hits":[
-			{"san":"www.example.com","all_sans":["www.example.com","api.example.com"]},
-			{"san":"*.dev.example.com"},
 			{"san":"www.example.com"},
+			{"san":"api.example.com"},
+			{"san":"*.dev.example.com"},
 			{"san":"other.org"}
 		],"next_cursor":""}`)
 	}))

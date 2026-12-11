@@ -24,17 +24,17 @@ const searchURL = "https://api.hexawatch.eu/api/search"
 
 const (
 	pageSize = 10000
-	// A 429 with a short Retry-After means a burst was spent: wait and
-	// retry, a few times. A longer one (a spent daily or monthly quota)
-	// ends the search for this domain.
-	maxRetries   = 3
+	// A 429 with a short Retry-After means the burst is spent and the
+	// domain waits its turn (keyless refills one request a second, shared
+	// by the -t domains running at once). A longer one, a spent daily or
+	// monthly quota, ends the search for this domain.
+	maxRetries   = 30
 	maxRetryWait = 10 * time.Second
 )
 
 type searchResponse struct {
 	Hits []struct {
-		SAN     string   `json:"san"`
-		AllSANs []string `json:"all_sans"`
+		SAN string `json:"san"`
 	} `json:"hits"`
 	NextCursor string `json:"next_cursor"`
 }
@@ -67,7 +67,6 @@ func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Se
 			close(results)
 		}(time.Now())
 
-		seen := make(map[string]struct{})
 		cursor := ""
 		for {
 			page, err := s.fetch(ctx, domain, cursor, session, keys, &stats)
@@ -79,22 +78,16 @@ func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Se
 				return
 			}
 			for _, hit := range page.Hits {
-				for _, name := range append([]string{hit.SAN}, hit.AllSANs...) {
-					// A wildcard certificate still names its parent: *.dev.example.com gives dev.example.com.
-					for _, sub := range session.Extractor.Extract(strings.TrimPrefix(name, "*.")) {
-						if _, dup := seen[sub]; dup {
-							continue
-						}
-						seen[sub] = struct{}{}
-						select {
-						case <-ctx.Done():
-							return
-						case results <- subscraping.Result{Source: s.Name(), Type: subscraping.Subdomain, Value: sub}:
-							stats.Results++
-						}
-						if session.MaxResults > 0 && stats.Results >= session.MaxResults {
-							return
-						}
+				// A wildcard certificate still names its parent: *.dev.example.com gives dev.example.com.
+				for _, sub := range session.Extractor.Extract(strings.TrimPrefix(hit.SAN, "*.")) {
+					select {
+					case <-ctx.Done():
+						return
+					case results <- subscraping.Result{Source: s.Name(), Type: subscraping.Subdomain, Value: sub}:
+						stats.Results++
+					}
+					if session.MaxResults > 0 && stats.Results >= session.MaxResults {
+						return
 					}
 				}
 			}
