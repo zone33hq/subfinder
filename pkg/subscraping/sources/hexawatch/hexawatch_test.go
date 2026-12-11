@@ -72,6 +72,7 @@ func newHarness(t *testing.T, key string, replies ...reply) *harness {
 	}
 	prev := notify
 	notify = func(msg string) { h.notes = append(h.notes, msg) }
+	run = &runState{} // each test is a fresh subfinder run
 	t.Cleanup(func() { notify = prev })
 	return h
 }
@@ -225,4 +226,28 @@ func TestRateLimitedWithoutRetryAfterStops(t *testing.T) {
 	require.Empty(t, errs)
 	require.Len(t, h.fake.requests, 1)
 	require.Less(t, time.Since(start), time.Second)
+}
+
+// subfinder builds a new Source for every domain of a run, so the pacing,
+// the spent quota and the one notice must hold across instances.
+func TestRunStateSpansSourceInstances(t *testing.T) {
+	quota := reply{status: http.StatusTooManyRequests,
+		body:    `{"error":"quota_exceeded","message":"Monthly cap reached.","retry_after_seconds":86000}`,
+		headers: map[string]string{"Retry-After": "86000"}}
+	h := newHarness(t, "", quota)
+	h.run("example.com")
+	h.source = &Source{} // the next domain gets a fresh instance
+	h.run("example.org")
+	require.Len(t, h.fake.requests, 1, "no request after the quota is spent, even from a new instance")
+	require.Len(t, h.notes, 1)
+}
+
+func TestOneNoticeAcrossSourceInstances(t *testing.T) {
+	empty := anon(`{"hits":[],"next_cursor":""}`)
+	empty.headers["X-Hexawatch-Min-Interval-Ms"] = "0"
+	h := newHarness(t, "", empty, empty)
+	h.run("example.com")
+	h.source = &Source{}
+	h.run("example.org")
+	require.Len(t, h.notes, 1)
 }

@@ -65,14 +65,20 @@ type Source struct {
 	mu      sync.Mutex
 	stats   subscraping.Statistics
 	apiKeys []string
+}
 
-	// Run-wide state: one Source serves every domain of a subfinder run.
+// runState is shared by every Source of the process: subfinder builds a
+// new Source for each domain of a run, but the API's spacing, a spent
+// monthly quota and the single notice line hold for the whole run.
+type runState struct {
 	pace        sync.Mutex
 	nextAllowed time.Time
 	interval    time.Duration
 	quotaSpent  bool
 	noticeOnce  sync.Once
 }
+
+var run = &runState{}
 
 // Run function returns all subdomains found with the service
 func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Session) <-chan subscraping.Result {
@@ -91,9 +97,9 @@ func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Se
 			close(results)
 		}(time.Now())
 
-		s.pace.Lock()
-		spent := s.quotaSpent
-		s.pace.Unlock()
+		run.pace.Lock()
+		spent := run.quotaSpent
+		run.pace.Unlock()
 		if spent {
 			stats.Skipped = true
 			return
@@ -135,9 +141,9 @@ func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Se
 		// one, otherwise, without a key, what a key would change.
 		switch {
 		case hint != "":
-			s.noticeOnce.Do(func() { notify(hint) })
+			run.noticeOnce.Do(func() { notify(hint) })
 		case keys.Empty():
-			s.noticeOnce.Do(func() {
+			run.noticeOnce.Do(func() {
 				notify(fmt.Sprintf("Hexawatch: used without a key, at one request every %s. A free key (no card) or a paid plan goes faster and deeper: %s", s.intervalText(), signupURL))
 			})
 		}
@@ -184,10 +190,10 @@ func (s *Source) fetch(ctx context.Context, session *subscraping.Session, keys *
 			retry, canRetry := retryAfter(resp.Header)
 			session.DiscardHTTPResponse(resp)
 			if why.Error == "quota_exceeded" {
-				s.pace.Lock()
-				s.quotaSpent = true
-				s.pace.Unlock()
-				s.noticeOnce.Do(func() { notify("Hexawatch: " + why.Message + " " + signupURL) })
+				run.pace.Lock()
+				run.quotaSpent = true
+				run.pace.Unlock()
+				run.noticeOnce.Do(func() { notify("Hexawatch: " + why.Message + " " + signupURL) })
 				return nil, true
 			}
 			if attempt == 0 && canRetry {
@@ -220,16 +226,16 @@ func (s *Source) fail(results chan<- subscraping.Result, stats *subscraping.Stat
 // waitTurn sleeps until the API's interval since the previous request has
 // passed. Requests are spaced across every domain of the run.
 func (s *Source) waitTurn(ctx context.Context) error {
-	s.pace.Lock()
-	wait := time.Until(s.nextAllowed)
-	interval := s.interval
-	s.pace.Unlock()
+	run.pace.Lock()
+	wait := time.Until(run.nextAllowed)
+	interval := run.interval
+	run.pace.Unlock()
 	if wait > 0 && !sleep(ctx, wait) {
 		return ctx.Err()
 	}
-	s.pace.Lock()
-	s.nextAllowed = time.Now().Add(interval)
-	s.pace.Unlock()
+	run.pace.Lock()
+	run.nextAllowed = time.Now().Add(interval)
+	run.pace.Unlock()
 	return nil
 }
 
@@ -243,18 +249,18 @@ func (s *Source) learnInterval(h http.Header, keyless bool) {
 	if ms, err := strconv.Atoi(h.Get("X-Hexawatch-Min-Interval-Ms")); err == nil && ms >= 0 {
 		interval = time.Duration(ms) * time.Millisecond
 	}
-	s.pace.Lock()
-	if extra := interval - s.interval; extra > 0 {
-		s.nextAllowed = s.nextAllowed.Add(extra)
+	run.pace.Lock()
+	if extra := interval - run.interval; extra > 0 {
+		run.nextAllowed = run.nextAllowed.Add(extra)
 	}
-	s.interval = interval
-	s.pace.Unlock()
+	run.interval = interval
+	run.pace.Unlock()
 }
 
 func (s *Source) intervalText() string {
-	s.pace.Lock()
-	d := s.interval
-	s.pace.Unlock()
+	run.pace.Lock()
+	d := run.interval
+	run.pace.Unlock()
 	if d <= 0 {
 		d = anonymousInterval
 	}
