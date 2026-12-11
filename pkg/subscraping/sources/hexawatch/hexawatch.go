@@ -34,11 +34,10 @@ const (
 	pageLimit = 10000
 	// maxRetryWait bounds the single wait on a rate-limit answer.
 	maxRetryWait = 30 * time.Second
+	// anonymousInterval is the spacing the API enforces without a key,
+	// used when an answer does not say.
+	anonymousInterval = 5 * time.Second
 )
-
-// anonymousInterval is the spacing the API enforces without a key, used
-// until a response says otherwise. A variable only so tests can shorten it.
-var anonymousInterval = 5 * time.Second
 
 // notify prints a line for the user at info level. A variable so tests can
 // read what the source says.
@@ -76,8 +75,12 @@ type runState struct {
 	nextAllowed time.Time
 	interval    time.Duration
 	learned     bool // interval came from a response
-	quotaSpent  bool
-	noticeOnce  sync.Once
+	// Until the first answer names the plan, one request goes out and the
+	// others wait for it on firstDone.
+	firstSent  bool
+	firstDone  chan struct{}
+	quotaSpent bool
+	noticeOnce sync.Once
 }
 
 var run = &runState{}
@@ -165,7 +168,7 @@ func (s *Source) fetch(ctx context.Context, session *subscraping.Session, keys *
 	reqURL := baseURL + "/api/search?" + q.Encode()
 
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := s.waitTurn(ctx, keys.Empty()); err != nil {
+		if err := s.waitTurn(ctx); err != nil {
 			return nil, true
 		}
 		resp, err := keys.Do(session, func(key string) (*http.Response, error) {
@@ -174,6 +177,8 @@ func (s *Source) fetch(ctx context.Context, session *subscraping.Session, keys *
 		})
 		if resp != nil {
 			s.learnInterval(resp.Header, keys.Empty())
+		} else {
+			s.noAnswer(keys.Empty())
 		}
 		var statusErr *subscraping.StatusCodeError
 		switch {
@@ -226,20 +231,37 @@ func (s *Source) fail(results chan<- subscraping.Result, stats *subscraping.Stat
 }
 
 // waitTurn sleeps until the API's interval since the previous request has
-// passed. Requests are spaced across every domain of the run.
-func (s *Source) waitTurn(ctx context.Context, keyless bool) error {
-	// Reserve the next slot under the lock, so domains enumerated at the
-	// same time queue one interval apart instead of firing together.
+// passed. Requests are spaced across every domain of the run, including
+// domains enumerated at the same time.
+func (s *Source) waitTurn(ctx context.Context) error {
 	run.pace.Lock()
+	if !run.learned {
+		if !run.firstSent {
+			run.firstSent = true
+			run.nextAllowed = time.Now()
+			run.pace.Unlock()
+			return nil
+		}
+		if run.firstDone == nil {
+			run.firstDone = make(chan struct{})
+		}
+		done := run.firstDone
+		run.pace.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-done:
+		}
+		run.pace.Lock()
+	}
+	// Reserve the next slot under the lock, so concurrent domains queue
+	// one interval apart instead of firing together. The API's bucket
+	// holds one request: leave 5 % so network jitter never lands one early.
 	slot := time.Now()
 	if run.nextAllowed.After(slot) {
 		slot = run.nextAllowed
 	}
-	interval := run.interval
-	if !run.learned && keyless {
-		interval = anonymousInterval
-	}
-	run.nextAllowed = slot.Add(interval)
+	run.nextAllowed = slot.Add(run.interval + run.interval/20)
 	run.pace.Unlock()
 	if !sleep(ctx, time.Until(slot)) {
 		return ctx.Err()
@@ -266,12 +288,33 @@ func (s *Source) learnInterval(h http.Header, keyless bool) {
 		interval = time.Duration(ms) * time.Millisecond
 	}
 	run.pace.Lock()
+	defer run.pace.Unlock()
 	if extra := interval - run.interval; extra > 0 {
-		run.nextAllowed = run.nextAllowed.Add(extra)
+		run.nextAllowed = run.nextAllowed.Add(extra + extra/20)
 	}
 	run.interval = interval
-	run.learned = true
+	run.answered()
+}
+
+// noAnswer releases the requests waiting on the first answer when it never
+// came (network error): they fall back to the default spacing.
+func (s *Source) noAnswer(keyless bool) {
+	run.pace.Lock()
+	learned := run.learned
 	run.pace.Unlock()
+	if !learned {
+		s.learnInterval(http.Header{}, keyless)
+	}
+}
+
+// answered marks the plan's spacing as known; run.pace is held.
+func (r *runState) answered() {
+	if !r.learned {
+		r.learned = true
+		if r.firstDone != nil {
+			close(r.firstDone)
+		}
+	}
 }
 
 func (s *Source) intervalText() string {

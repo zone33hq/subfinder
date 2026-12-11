@@ -74,9 +74,7 @@ func newHarness(t *testing.T, key string, replies ...reply) *harness {
 	prev := notify
 	notify = func(msg string) { h.notes = append(h.notes, msg) }
 	run = &runState{} // each test is a fresh subfinder run
-	prevInterval := anonymousInterval
-	anonymousInterval = 20 * time.Millisecond // spacing before the first response
-	t.Cleanup(func() { notify = prev; anonymousInterval = prevInterval })
+	t.Cleanup(func() { notify = prev })
 	return h
 }
 
@@ -279,7 +277,7 @@ func gaps(at []time.Time) []time.Duration {
 func TestConcurrentDomainsKeepTheSpacing(t *testing.T) {
 	paced := reply{status: http.StatusOK, body: `{"hits":[],"next_cursor":""}`, headers: map[string]string{"X-Hexawatch-Min-Interval-Ms": "150"}}
 	h := newHarness(t, "crt_live_test", paced, paced, paced)
-	run.interval = 150 * time.Millisecond
+	run.interval, run.learned = 150*time.Millisecond, true
 	runConcurrently(h, "example.com", "example.org", "example.net")
 	require.Len(t, h.fake.at, 3)
 	for _, g := range gaps(h.fake.at) {
@@ -290,7 +288,6 @@ func TestConcurrentDomainsKeepTheSpacing(t *testing.T) {
 func TestConcurrentKeylessFirstRequestsAreSpaced(t *testing.T) {
 	empty := reply{status: http.StatusOK, body: `{"hits":[],"next_cursor":""}`, headers: map[string]string{"X-Hexawatch-Min-Interval-Ms": "150"}}
 	h := newHarness(t, "", empty, empty)
-	anonymousInterval = 150 * time.Millisecond
 	runConcurrently(h, "example.com", "example.org")
 	require.Len(t, h.fake.at, 2)
 	require.GreaterOrEqual(t, gaps(h.fake.at)[0], 140*time.Millisecond)
@@ -301,8 +298,29 @@ func TestConcurrentDomainsStopAfterTheQuota(t *testing.T) {
 		body:    `{"error":"quota_exceeded","message":"Monthly cap reached.","retry_after_seconds":86000}`,
 		headers: map[string]string{"Retry-After": "86000", "X-Hexawatch-Min-Interval-Ms": "50"}}
 	h := newHarness(t, "crt_live_test", quota, quota, quota)
-	run.interval = 50 * time.Millisecond
+	run.interval, run.learned = 50*time.Millisecond, true
 	runConcurrently(h, "example.com", "example.org", "example.net")
 	require.Len(t, h.fake.requests, 1)
 	require.Len(t, h.notes, 1)
+}
+
+// The API's bucket holds one request: arriving a hair early is refused, so
+// requests leave a margin over the announced interval.
+func TestSpacingKeepsAMarginOverTheInterval(t *testing.T) {
+	paced := reply{status: http.StatusOK, body: `{"hits":[],"next_cursor":""}`, headers: map[string]string{"X-Hexawatch-Min-Interval-Ms": "200"}}
+	h := newHarness(t, "crt_live_test", paced, paced)
+	run.interval, run.learned = 200*time.Millisecond, true
+	runConcurrently(h, "example.com", "example.org")
+	require.GreaterOrEqual(t, gaps(h.fake.at)[0], 209*time.Millisecond)
+}
+
+// Before the first answer a run does not know its plan: one request goes
+// out, the others wait for it, so a spent quota stops them all.
+func TestConcurrentKeyedFirstRequestsWaitForTheFirstAnswer(t *testing.T) {
+	quota := reply{status: http.StatusTooManyRequests,
+		body:    `{"error":"quota_exceeded","message":"Monthly cap reached.","retry_after_seconds":86000}`,
+		headers: map[string]string{"Retry-After": "86000", "X-Hexawatch-Min-Interval-Ms": "1000"}}
+	h := newHarness(t, "crt_live_test", quota, quota)
+	runConcurrently(h, "example.com", "example.org")
+	require.Len(t, h.fake.requests, 1)
 }
