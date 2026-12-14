@@ -20,16 +20,9 @@ import (
 // Hexawatch searches the Certificate Transparency logs. Without a key it
 // returns the first 1,000 names per domain; with a key, pages of up to
 // 10,000 that the cursor follows as deep as the plan allows.
-const searchURL = "https://api.hexawatch.eu/api/search"
-
 const (
-	pageSize = 10000
-	// A 429 with a short Retry-After means the burst is spent and the
-	// domain waits its turn (keyless refills one request a second, shared
-	// by the -t domains running at once). A longer one, a spent daily or
-	// monthly quota, ends the search for this domain.
-	maxRetries   = 30
-	maxRetryWait = 10 * time.Second
+	searchURL = "https://api.hexawatch.eu/api/search"
+	pageSize  = 10000
 )
 
 type searchResponse struct {
@@ -101,7 +94,8 @@ func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Se
 	return results
 }
 
-// fetch gets one page, waiting out short Retry-After answers.
+// fetch gets one page. Errors carry the API's own message, such as a
+// spent daily quota, and are not retried.
 func (s *Source) fetch(ctx context.Context, domain, cursor string, session *subscraping.Session, keys *subscraping.KeyRing[string], stats *subscraping.Statistics) (*searchResponse, error) {
 	query := url.Values{"q": {"*." + domain}, "limit": {strconv.Itoa(pageSize)}, "client": {"subfinder"}}
 	if cursor != "" {
@@ -109,57 +103,30 @@ func (s *Source) fetch(ctx context.Context, domain, cursor string, session *subs
 	}
 	endpoint := searchURL + "?" + query.Encode()
 
-	for attempt := 0; ; attempt++ {
-		resp, err := keys.Do(session, func(key string) (*http.Response, error) {
-			headers := map[string]string{"User-Agent": "subfinder", "Accept": "application/json"}
-			if key != "" {
-				headers["Authorization"] = "Bearer " + key
-			}
-			stats.Requests++
-			return session.Get(ctx, endpoint, "", headers)
-		})
-		if err == nil {
-			var page searchResponse
-			decodeErr := jsoniter.NewDecoder(resp.Body).Decode(&page)
-			session.DiscardHTTPResponse(resp)
-			if decodeErr != nil {
-				return nil, fmt.Errorf("hexawatch sent a reply that is not JSON: %w", decodeErr)
-			}
-			return &page, nil
+	resp, err := keys.Do(session, func(key string) (*http.Response, error) {
+		headers := map[string]string{"User-Agent": "subfinder", "Accept": "application/json"}
+		if key != "" {
+			headers["Authorization"] = "Bearer " + key
 		}
-		if resp == nil {
-			return nil, err
-		}
-		wait, retryable := retryAfter(resp)
+		stats.Requests++
+		return session.Get(ctx, endpoint, "", headers)
+	})
+	if resp == nil {
+		return nil, err
+	}
+	defer session.DiscardHTTPResponse(resp)
+	if err != nil {
 		var apiErr errorResponse
-		_ = jsoniter.NewDecoder(resp.Body).Decode(&apiErr)
-		session.DiscardHTTPResponse(resp)
-		if !retryable || attempt == maxRetries {
-			if apiErr.Message != "" {
-				return nil, fmt.Errorf("%s: %w", apiErr.Message, err)
-			}
-			return nil, err
+		if jsoniter.NewDecoder(resp.Body).Decode(&apiErr) == nil && apiErr.Message != "" {
+			return nil, fmt.Errorf("%s: %w", apiErr.Message, err)
 		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(wait):
-		}
+		return nil, err
 	}
-}
-
-// retryAfter reports how long a 429 asks to wait, and whether that is
-// short enough to wait for.
-func retryAfter(resp *http.Response) (time.Duration, bool) {
-	if resp.StatusCode != http.StatusTooManyRequests {
-		return 0, false
+	var page searchResponse
+	if err := jsoniter.NewDecoder(resp.Body).Decode(&page); err != nil {
+		return nil, fmt.Errorf("hexawatch sent a reply that is not JSON: %w", err)
 	}
-	secs, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After")))
-	if err != nil || secs < 0 {
-		return 0, false
-	}
-	wait := time.Duration(secs) * time.Second
-	return wait, wait <= maxRetryWait
+	return &page, nil
 }
 
 // Name returns the name of the source

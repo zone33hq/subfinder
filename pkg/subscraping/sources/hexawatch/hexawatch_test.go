@@ -154,28 +154,26 @@ func TestHexawatchSource_MaxResultsStopsPaging(t *testing.T) {
 	assert.Equal(t, int32(1), calls.Load())
 }
 
-// A short Retry-After (a burst spent) is waited out and the request retried.
-func TestHexawatchSource_ShortRetryAfterIsHonoured(t *testing.T) {
+// A 429 is not retried, even with a short Retry-After: the API's per-second
+// limit is above what subfinder sends, so a 429 means another client on the
+// same IP, and waiting would only slow the run.
+func TestHexawatchSource_RateLimitedIsNotRetried(t *testing.T) {
 	const domain = "example.com"
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if calls.Add(1) == 1 {
-			w.Header().Set("Retry-After", "1")
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = fmt.Fprint(w, `{"error":"rate_limited","retry_after_seconds":1}`)
-			return
-		}
-		_, _ = fmt.Fprint(w, `{"hits":[{"san":"a.example.com"}],"next_cursor":""}`)
+		calls.Add(1)
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = fmt.Fprint(w, `{"error":"rate_limited","message":"Slow down."}`)
 	}))
 	t.Cleanup(server.Close)
 
-	start := time.Now()
 	subs, errs := runSource(t, &Source{}, newTestSession(t, server, domain, 0), domain)
 
-	assert.Empty(t, errs)
-	assert.Equal(t, []string{"a.example.com"}, subs)
-	assert.Equal(t, int32(2), calls.Load())
-	assert.GreaterOrEqual(t, time.Since(start), time.Second)
+	assert.Empty(t, subs)
+	require.Len(t, errs, 1)
+	assert.Contains(t, errs[0].Error(), "Slow down.")
+	assert.Equal(t, int32(1), calls.Load())
 }
 
 // A spent daily quota answers with a long Retry-After: no retry, and one
@@ -187,7 +185,7 @@ func TestHexawatchSource_SpentQuotaStops(t *testing.T) {
 		calls.Add(1)
 		w.Header().Set("Retry-After", "9383")
 		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = fmt.Fprint(w, `{"error":"quota_exceeded","message":"You've used the 100 requests allowed per IP today without a key.","retry_after_seconds":9383}`)
+		_, _ = fmt.Fprint(w, `{"error":"quota_exceeded","message":"You've used the 250 requests allowed per IP today without a key.","retry_after_seconds":9383}`)
 	}))
 	t.Cleanup(server.Close)
 
@@ -195,29 +193,11 @@ func TestHexawatchSource_SpentQuotaStops(t *testing.T) {
 
 	assert.Empty(t, subs)
 	require.Len(t, errs, 1)
-	assert.Contains(t, errs[0].Error(), "100 requests allowed per IP today")
+	assert.Contains(t, errs[0].Error(), "250 requests allowed per IP today")
 	var statusErr *subscraping.StatusCodeError
 	require.True(t, errors.As(errs[0], &statusErr))
 	assert.Equal(t, http.StatusTooManyRequests, statusErr.StatusCode)
 	assert.Equal(t, int32(1), calls.Load())
-}
-
-// Retries on short Retry-After are bounded.
-func TestHexawatchSource_RetriesAreBounded(t *testing.T) {
-	const domain = "example.com"
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		w.Header().Set("Retry-After", "0")
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = fmt.Fprint(w, `{"error":"rate_limited"}`)
-	}))
-	t.Cleanup(server.Close)
-
-	_, errs := runSource(t, &Source{}, newTestSession(t, server, domain, 0), domain)
-
-	require.Len(t, errs, 1)
-	assert.Equal(t, int32(1+maxRetries), calls.Load())
 }
 
 func TestHexawatchSource_RefusedKey(t *testing.T) {
@@ -250,22 +230,4 @@ func TestHexawatchSource_NotJSON(t *testing.T) {
 
 	assert.Empty(t, subs)
 	assert.Len(t, errs, 1)
-}
-
-// Cancelling the run while waiting out a Retry-After returns at once.
-func TestHexawatchSource_CancelWhileWaiting(t *testing.T) {
-	const domain = "example.com"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Retry-After", "10")
-		w.WriteHeader(http.StatusTooManyRequests)
-	}))
-	t.Cleanup(server.Close)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	_, errs := runSourceCtx(t, ctx, &Source{}, newTestSession(t, server, domain, 0), domain)
-
-	assert.Less(t, time.Since(start), 2*time.Second)
-	assert.Empty(t, errs)
 }
